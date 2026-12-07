@@ -1368,6 +1368,7 @@ void nv_rs_firmware_release(void *handle)
     release_firmware(handle);
 }
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
+bool nv_rs_rm_api_trylock(void) { return mutex_trylock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions_lock); }
 void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions_lock); }

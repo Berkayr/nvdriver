@@ -309,6 +309,24 @@ class TestNodeLockOrder(unittest.TestCase):
         cls.bodies = function_bodies(cls.source)
         cls.rmapi = without_comments(RMAPI_C.read_text(encoding="utf-8"))
 
+    def test_modeset_irq_dispatch_does_not_block_on_rm_api(self):
+        kernel = ROOT / "src/nvidia/kernel"
+        functions = {}
+        for path in ("ga10x_events.rs", "modeset_ffi.rs"):
+            functions.update(rust_functions(without_comments((kernel / path).read_text(encoding="utf-8"))))
+        reached = set()
+        pending = ["ga10x_thread"]
+        while pending:
+            name = pending.pop()
+            if name in reached:
+                continue
+            reached.add(name)
+            body = functions[name]
+            blocking = re.search(r"\b(?:LockGuard::acquire|nv_rs_rm_api_lock)\s*\(", body)
+            self.assertIsNone(blocking, f"IRQ-thread modeset dispatch must not block on rm_api ({name})")
+            pending.extend(call for call in re.findall(r"\b(\w+)\s*\(", body) if call in functions)
+        self.assertIn("dispatch_modeset_pending", reached)
+
     def test_bridge_rpc_holds_node_mutex(self):
         paths = {"set_page_directory": RM_STEP["unset_page_directory"], **RM_STEP}
         covered = 0
