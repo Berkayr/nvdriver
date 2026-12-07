@@ -327,6 +327,21 @@ class TestNodeLockOrder(unittest.TestCase):
             pending.extend(call for call in re.findall(r"\b(\w+)\s*\(", body) if call in functions)
         self.assertIn("dispatch_modeset_pending", reached)
 
+    def test_modeset_stop_clears_pending_masks_after_irq_close(self):
+        path = ROOT / "src/nvidia/kernel/ga10x_events.rs"
+        source = without_comments(path.read_text(encoding="utf-8"))
+        stop = dict(rust_functions(source))["stop"]
+        close = re.search(r"\bunsafe\s*\{\s*nv_rs_irq_close\(irq\)\s*\}\s*;", stop)
+        self.assertIsNotNone(close, "stop() must close the IRQ")
+        closed = re.search(r"\bif\s+closed\s*\{", stop[close.end():])
+        self.assertIsNotNone(closed, "stop() must check that IRQ teardown succeeded")
+        cleanup = block_body(stop, close.end() + closed.end())
+        masks = ("vblank_pending", "hotplug_plug_pending", "hotplug_unplug_pending")
+        missing = [mask for mask in masks if not re.search(
+            rf"\be\.{mask}\s*\.store\(\s*0\s*,\s*Ordering::\w+\s*\)\s*;", cleanup
+        )]
+        self.assertFalse(missing, "stop() must clear after successful nv_rs_irq_close: " + ", ".join(missing))
+
     def test_bridge_rpc_holds_node_mutex(self):
         paths = {"set_page_directory": RM_STEP["unset_page_directory"], **RM_STEP}
         covered = 0

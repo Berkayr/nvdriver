@@ -32,7 +32,7 @@ use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
     PDISP_FE_INTR_RETRIGGER_LOW,
 };
-use nv_rs_core::gpu::display::DispIrqEventKind;
+use nv_rs_core::gpu::display::display_channels::DispIrqEventKind;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
@@ -1037,6 +1037,10 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
         core::hint::spin_loop();
     }
     if closed {
+        // The IRQ thread can no longer restore undelivered modeset events.
+        e.vblank_pending.store(0, Ordering::Release);
+        e.hotplug_plug_pending.store(0, Ordering::Release);
+        e.hotplug_unplug_pending.store(0, Ordering::Release);
         e.armed.store(false, Ordering::Release);
     }
 }
