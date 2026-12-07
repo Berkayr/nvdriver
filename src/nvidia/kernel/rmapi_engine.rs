@@ -480,6 +480,8 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
+    pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
@@ -561,6 +563,7 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
+            free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
@@ -626,6 +629,7 @@ impl LiveEngine {
 
     pub fn clear_and_free(&mut self) {
         self.tsg_gr_ctxs.clear_and_free();
+        self.free_blocks.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         for rl in self.uvm_rl_entries.iter_mut() {
@@ -867,6 +871,23 @@ impl LiveEngine {
             unsafe {
                 let _ = nv_rs_pci_write32(self.pci, offset, val);
             }
+        }
+    }
+
+    /// A 4 KiB arena block: a freed one first, else a new one from the arena.
+    fn alloc_block(&mut self) -> Option<u64> {
+        self.free_blocks.pop().or_else(|| self.alloc_vram(0x1000, 0x1000))
+    }
+
+    /// Puts a freed 4 KiB arena block on the reuse list.
+    fn release_block(&mut self, addr: u64) {
+        if nv_rs_core::rmapi::channel::reusable_block(
+            addr,
+            self.vram_cursor,
+            self.free_blocks.as_slice(),
+        ) {
+            // ponytail: on a heap failure the block leaks, as before.
+            let _ = self.free_blocks.push(addr);
         }
     }
 
@@ -1457,9 +1478,10 @@ impl LiveEngine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
+        read_only: bool,
     ) -> Option<()> {
         self.map_rm_default_sysmem_with_flags(
-            va_base, os_token, start_page, page_count, false, true, false,
+            va_base, os_token, start_page, page_count, read_only, true, false,
         )
         .ok()
     }
@@ -2115,6 +2137,7 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.free_blocks.clear_and_free();
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -3693,6 +3716,7 @@ impl LiveEngine {
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
+        self.free_blocks.clear_and_free();
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
@@ -3918,8 +3942,14 @@ impl LiveEngine {
     /// Clears post-fault HUB/PFIFO/PGRAPH exception interrupts, resets stuck PGRAPH ctxsw
     /// state, preempts `runlist`, and drains PGRAPH back to idle.
     /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640)`.
+    /// `is_faulting_context` says whether an instance address belongs to the faulting TSG
+    /// (no GR reset while another client's context is resident).
     #[inline(never)]
-    pub fn rc_clear_engine_faults(&mut self, runlist: u32) -> (u32, u32, u32) {
+    pub fn rc_clear_engine_faults(
+        &mut self,
+        runlist: u32,
+        is_faulting_context: &dyn Fn(u64) -> bool,
+    ) -> (u32, u32, u32) {
         if !self.active || self.pci.is_null() {
             return (0, 0, 0);
         }
@@ -3990,9 +4020,11 @@ impl LiveEngine {
         //    GR StateLoad (`_nv033298rm`) + PMU ACR FECS/GPCCS bootstrap (`_nv033633rm`)
         //    on the live runtime bring-up thread. Fall back to FECS ctxsw pulse if runtime
         //    reset is unavailable.
-        if self.rd32(0x40_0700) != 0
-            || (self.rd32(0x40_9b00) & 0x8000_0000) != 0
-            || (self.rd32(0x2640) & 0x8000_0000) != 0
+        let fecs_ctx = self.rd32(0x40_9b00);
+        if nv_rs_core::gpu::gr_golden::rc_may_reset_gr(fecs_ctx, is_faulting_context)
+            && (self.rd32(0x40_0700) != 0
+                || (fecs_ctx & 0x8000_0000) != 0
+                || (self.rd32(0x2640) & 0x8000_0000) != 0)
         {
             let reset_rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
             if reset_rc != 0 {
@@ -4321,9 +4353,10 @@ impl Engine for LiveEngine {
         os_token: u64,
         start_page: u64,
         page_count: u64,
+        read_only: bool,
     ) -> NvStatus {
         if self
-            .map_rm_default_sysmem(va, os_token, start_page, page_count)
+            .map_rm_default_sysmem(va, os_token, start_page, page_count, read_only)
             .is_some()
         {
             status::OK
@@ -4451,8 +4484,11 @@ impl Engine for LiveEngine {
         _gpu: u32,
         _group: u32,
     ) -> Result<[u64; RUNQUEUES], NvStatus> {
-        let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-        let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let b0 = self.alloc_block().ok_or(status::NO_MEMORY)?;
+        let Some(b1) = self.alloc_block() else {
+            self.release_block(b0);
+            return Err(status::NO_MEMORY);
+        };
         self.pramin_zero(b0, 0x1000);
         self.pramin_zero(b1, 0x1000);
         Ok([b0, b1])
@@ -4466,8 +4502,14 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn method_buffers_reuse(&mut self, _gpu: u32, buffers: [u64; RUNQUEUES]) {
+        for b in buffers {
+            self.release_block(b);
+        }
+    }
+
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
-        let addr = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let addr = self.alloc_block().ok_or(status::NO_MEMORY)?;
         self.pramin_zero(addr, 0x1000);
         self.flush_bus();
         Ok(Instance {
@@ -4476,7 +4518,12 @@ impl Engine for LiveEngine {
         })
     }
 
-    fn instance_free(&mut self, _gpu: u32, _channel: u32, _instance: Instance) {}
+    /// Called after `unbind` (the core defers it while removal from a runlist is pending).
+    fn instance_free(&mut self, _gpu: u32, _channel: u32, instance: Instance) {
+        if instance.aperture == Aperture::Video {
+            self.release_block(instance.address);
+        }
+    }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
@@ -6147,6 +6194,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn method_buffers_reuse(&mut self, gpu: u32, buffers: [u64; RUNQUEUES]) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.method_buffers_reuse(gpu, buffers);
+        }
+    }
+
     fn instance_alloc(&mut self, gpu: u32, channel: u32) -> Result<Instance, NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_alloc(gpu, channel),
@@ -6509,9 +6562,10 @@ impl Engine for LiveEnginePool {
         os_token: u64,
         start_page: u64,
         page_count: u64,
+        read_only: bool,
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.map_default_sysmem(gpu, va, os_token, start_page, page_count),
+            Some(e) => e.map_default_sysmem(gpu, va, os_token, start_page, page_count, read_only),
             None => status::OK,
         }
     }

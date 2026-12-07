@@ -48,6 +48,9 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    /// The live references `pin_external` gave (not logged).
+    pins: Vec<u32>,
+    next_pin: u32,
 }
 
 struct MockTree {
@@ -189,6 +192,31 @@ impl Backend for Mock {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
         }
+        Ok(())
+    }
+    fn pin_external(
+        &mut self,
+        client: u32,
+        object: u32,
+    ) -> Result<Result<u32, NvStatus>, Unavailable> {
+        if let Some(("pin_external", result)) = self.fail {
+            return Ok(Err(result));
+        }
+        assert!(
+            client != 0 || self.pins.contains(&object),
+            "pin of a dropped pin"
+        );
+        self.next_pin += 1;
+        self.pins.push(self.next_pin);
+        Ok(Ok(self.next_pin))
+    }
+    fn unpin_external(&mut self, pin: u32) -> Result<(), Unavailable> {
+        let at = self
+            .pins
+            .iter()
+            .position(|&p| p == pin)
+            .expect("unpin of no pin");
+        self.pins.remove(at);
         Ok(())
     }
     fn retain_channel(
@@ -4267,6 +4295,116 @@ fn external_object_follows_a_split_mapping() {
     );
 }
 
+/// Each external mapping holds a reference to its RM memory (the original's
+/// duped handle), so freeing the user's handle cannot free memory the GPU still maps. A split
+/// takes one more reference; an unmap, a free, a failed map and the GPU VA space teardown drop
+/// theirs.
+#[test]
+fn external_mappings_hold_their_rm_memory() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    let (base, size) = (0x2_0000_0000u64, 0x40_0000u64);
+    let unmap = |file: &mut TestFile, mock: &mut Mock, at: u64, len: u64| {
+        call(
+            file,
+            mock,
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &[
+                (0, &at.to_le_bytes()),
+                (8, &len.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0
+    };
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    // a hole: two pieces, two references
+    assert_eq!(unmap(&mut file, &mut mock, base + 0x10_0000, 0x10_0000), 0);
+    assert_eq!(mock.pins.len(), 2);
+    // a trim keeps the piece and its reference
+    assert_eq!(unmap(&mut file, &mut mock, base + 0x20_0000, 0x1000), 0);
+    assert_eq!(mock.pins.len(), 2);
+    assert_eq!(unmap(&mut file, &mut mock, base, 0x10_0000), 0);
+    assert_eq!(mock.pins.len(), 1);
+    // a map over the rest replaces it: one reference for the new mapping
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    assert!(mock.pins.is_empty());
+    // no reference: the mapping is undone and the map fails
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    mock.fail = Some(("pin_external", status::INSUFFICIENT_RESOURCES));
+    assert_eq!(
+        map(&mut file, &mut mock, base, size, one, 1),
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    mock.fail = None;
+    assert!(mock.pins.is_empty());
+    let token = mock.trees[0].token;
+    assert_eq!(mock.mapped(token), vec![]);
+    // the GPU VA space teardown drops the references of its mappings
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert!(mock.pins.is_empty());
+}
+
+#[test]
+fn kept_gpu_va_space_retains_its_external_memory_pin() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &attrs, 1), 0);
+    let pin = mock.pins[0];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0, 0),
+        0
+    );
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.pins, [pin]);
+}
+
 /// The external mappings of `file`, checked: stored by `(gpu, start)` and disjoint on each GPU
 /// (`uvm_range_tree_t` order).
 fn checked_maps<const R: usize, const C: usize>(file: &File<R, C>) -> Vec<(u8, u64, u64, u64)> {
@@ -4681,6 +4819,38 @@ fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
     assert_eq!(
         checked_ranges(&file),
         [(0x3000_0000, 0x3000_0fff), (0x4010_0000, 0x4010_0fff)]
+    );
+}
+
+#[test]
+fn eager_uvm_kernel_pages_have_a_request_cap_and_a_host_budget() {
+    const G: u64 = 1 << 30;
+    let budget = 64 * G; // half of a 128 GiB host
+                         // ordinary pools and managed ranges fit
+    assert!(eager_pages_admit(0, 0x1000, budget));
+    assert!(eager_pages_admit(G, EAGER_MAX_BYTES, budget));
+    // path 1: one 64 GiB UVM_ALLOC_SEMAPHORE_POOL
+    assert!(
+        !eager_pages_admit(0, 64 * G, budget),
+        "64 GiB pool admitted"
+    );
+    assert!(
+        !eager_pages_admit(0, EAGER_MAX_BYTES + 0x1000, budget),
+        "request cap"
+    );
+    // path 2: many 256 MiB mmaps; the live total stops at the budget
+    assert!(eager_pages_admit(
+        budget - EAGER_MAX_BYTES,
+        EAGER_MAX_BYTES,
+        budget
+    ));
+    assert!(
+        !eager_pages_admit(budget - EAGER_MAX_BYTES + 0x1000, EAGER_MAX_BYTES, budget),
+        "budget"
+    );
+    assert!(
+        !eager_pages_admit(u64::MAX - 0x1000, 0x2000, u64::MAX),
+        "overflow"
     );
 }
 

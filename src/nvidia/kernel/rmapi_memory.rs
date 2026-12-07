@@ -38,12 +38,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_abandon_pages(token: u64);
     fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64)
     -> u32;
-    fn nv_rs_rmapi_os_lock_user_pages(
-        address: u64,
-        count: u64,
-        writable: bool,
-        token: *mut u64,
-    ) -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
@@ -83,6 +77,7 @@ unsafe extern "C" {
         length: u64,
         descriptor: i32,
         address: *mut u64,
+        owner: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video_scatter(
         gpu_id: u32,
@@ -91,6 +86,7 @@ unsafe extern "C" {
         count: usize,
         descriptor: i32,
         address: *mut u64,
+        owner: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
@@ -176,6 +172,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
@@ -333,22 +330,12 @@ impl OsMemory for KernelOs {
             )
         })
     }
-    /// Pins user-space pages for class 0x71 (`NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`).
-    fn lock_user_pages(
-        &mut self,
-        address: u64,
-        count: u64,
-        writable: bool,
-    ) -> Result<OsToken, NvStatus> {
-        let mut token = 0u64;
-        // SAFETY: out pointer is a live local; caller holds the node mutex.
-        match unsafe { nv_rs_rmapi_os_lock_user_pages(address, count, writable, &mut token) } {
-            0 => Ok(token),
-            error => Err(NvStatus(error)),
-        }
+    /// The ioctl supplies the descriptor's pin before acquiring the node mutex.
+    fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+        Err(status::INVALID_STATE)
     }
     fn unlock_user_pages(&mut self, pages: OsToken, _: u64, _: bool) {
-        // SAFETY: tokens are looked up, not dereferenced; node mutex held.
+        // SAFETY: the token is looked up, not dereferenced; the C helper takes nv_rs_rmapi_alloc_lock itself.
         unsafe { nv_rs_rmapi_os_unlock_user_pages(pages) }
     }
     fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
@@ -380,6 +367,10 @@ impl OsMemory for KernelOs {
         let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
         (owner != 0).then_some(owner)
     }
+    fn caller_ns_pid(&self, pid: u32) -> u32 {
+        // SAFETY: plain value; the C helper looks the pid up under RCU.
+        unsafe { nv_rs_rmapi_os_ns_pid(pid) }
+    }
     /// BAR1 video-memory mapping (`0x40` video memory / USERD).
     fn map_video(
         &mut self,
@@ -388,14 +379,33 @@ impl OsMemory for KernelOs {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
+        self.map_video_owned(gpu, offset, length, descriptor)
+            .map(|(address, _)| address)
+    }
+    /// [`Self::map_video`], and the owner token of the device file that holds the record.
+    fn map_video_owned(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
         let mut address = 0u64;
+        let mut owner = 0u64;
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
-        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
         match unsafe {
-            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
+            nv_rs_rmapi_os_map_video(
+                gpu,
+                bar1_offset,
+                length,
+                descriptor,
+                &mut address,
+                &mut owner,
+            )
         } {
-            0 => Ok(address),
+            0 => Ok((address, owner)),
             error => Err(NvStatus(error)),
         }
     }
@@ -418,7 +428,18 @@ impl OsMemory for KernelOs {
         extents: &[Extent],
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
+        self.map_video_scatter_owned(gpu, extents, descriptor)
+            .map(|(address, _)| address)
+    }
+    /// [`Self::map_video_scatter`], and the owner token of the device file.
+    fn map_video_scatter_owned(
+        &mut self,
+        gpu: u32,
+        extents: &[Extent],
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
         let mut address = 0u64;
+        let mut owner = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
         if super::pascal_userd_bar1_active(gpu) {
             // The dedicated root has no general framebuffer identity mapping.
@@ -460,9 +481,10 @@ impl OsMemory for KernelOs {
                 extents.len(),
                 descriptor,
                 &mut address,
+                &mut owner,
             )
         } {
-            0 => Ok(address),
+            0 => Ok((address, owner)),
             error => Err(NvStatus(error)),
         }
     }

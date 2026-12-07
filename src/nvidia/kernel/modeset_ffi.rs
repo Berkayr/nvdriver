@@ -124,11 +124,11 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
     }
 }
 
-struct LockGuard;
+pub(crate) struct LockGuard;
 
 impl LockGuard {
     #[inline(always)]
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe {
             nv_rs_rm_api_lock();
             Self
@@ -148,11 +148,11 @@ impl Drop for LockGuard {
 /// Strict lock order: `nv_rs_rm_api_lock` (`LockGuard`) -> `nv_rs_rmapi_lock`
 /// (`RmapiNodeLockGuard`), NEVER reverse. Never call `nv_rs_modeset_dispatch_irq`
 /// or external callbacks while holding `RmapiNodeLockGuard`.
-struct RmapiNodeLockGuard;
+pub(crate) struct RmapiNodeLockGuard;
 
 impl RmapiNodeLockGuard {
     #[inline(always)]
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe {
             nv_rs_rmapi_node_lock();
             Self

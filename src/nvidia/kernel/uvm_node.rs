@@ -42,11 +42,11 @@ unsafe extern "C" {
         count: u64,
         dmas_out: *mut u64,
     ) -> u32;
+    fn nv_rs_uvm_eager_budget_bytes() -> u64;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
 const MAX_CHANNELS: usize = FILE_CHANNELS;
-const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
 const PAGE_4K: u64 = mmu_v2::PAGE_4K;
 const PAGE_2M: u64 = mmu_v2::PAGE_2M;
 
@@ -416,39 +416,103 @@ impl SysmemPageTree {
         }
     }
 
-    fn unmap_range(&self, base: u64, length: u64) {
+    /// The PDE0 table that holds the slot of `va`, if the walk reaches it.
+    fn pde0(&self, va: u64) -> Option<usize> {
+        let (i3, i2, i1, _, _) = self.indices(va);
+        let p2 = self.pde3(va).and_then(|p3| self.find_child(p3, i3))?;
+        let p1 = self.find_child(p2, i2)?;
+        self.find_child(p1, i1)
+    }
+
+    /// The low 8 bytes of PDE0 slot `i0` of table `p0`: a 2 MiB PTE when its VALID bit is set.
+    fn slot_pte(&self, p0: usize, i0: u16) -> u64 {
+        let cpu = self.pages.as_slice()[p0].cpu.cast::<u64>();
+        // the table is one CPU-mapped 4K page and a PDE0 slot is 16 bytes, so `2 * i0` is in it
+        unsafe { ptr::read_volatile(cpu.add(usize::from(i0) * 2)) }
+    }
+
+    fn clear_slot(&self, p0: usize, i0: u16) {
+        let slot_off = u32::from(i0) * 16;
+        let p0_cpu = self.pages.as_slice()[p0].cpu;
+        unsafe {
+            nv_rs_uvm_write64(p0_cpu, slot_off, 0);
+            nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
+        }
+    }
+
+    /// Replaces the 2 MiB PTE in PDE0 slot `i0` of `p0` by a 4K table with the same 512
+    /// pages. The table is full before the slot points at it, and the slot's small half is set
+    /// before the 2 MiB PTE goes, so no page of it is unmapped on the way. False: no table (the
+    /// caller then clears the whole slot: an over-unmap, never a stale PTE).
+    fn split_huge(&mut self, p0: usize, i0: u16) -> bool {
+        let pte = self.slot_pte(p0, i0);
+        let Some(pt) = self.alloc_page(4) else {
+            return false;
+        };
+        let (pt_cpu, pt_phys) = {
+            let page = &self.pages.as_slice()[pt];
+            (page.cpu, page.phys)
+        };
+        for ip in 0..512u32 {
+            let sub = mmu_v2::huge_pte_subpage(pte, u64::from(ip), self.v3);
+            unsafe { nv_rs_uvm_write64(pt_cpu, ip * 8, sub) };
+        }
+        // refused only for a slot past the array or index 0, neither possible here; the table
+        // then stays unlinked in `pages` until `destroy`
+        if !mmu_v2::set_dir_child(self.children_mut(p0), i0, pt) {
+            return false;
+        }
+        let slot_off = u32::from(i0) * 16;
+        let p0_cpu = self.pages.as_slice()[p0].cpu;
+        let pde = self.pde(pt_phys);
+        unsafe {
+            nv_rs_uvm_write64(p0_cpu, slot_off + 8, pde);
+            nv_rs_uvm_write64(p0_cpu, slot_off, 0);
+        }
+        true
+    }
+
+    /// Clears the PTEs of `[base, base + length)`. The caller flushes the GPU TLB after.
+    fn unmap_range(&mut self, base: u64, length: u64) {
         if !self.active {
             return;
         }
-        let slice = self.pages.as_slice();
         let mut cur = 0u64;
         while cur < length {
             let va = base + cur;
-            if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
-                let (i3, i2, i1, i0, _) = self.indices(va);
-                if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
-                    if let Some(p1) = self.find_child(p2, i2) {
-                        if let Some(p0) = self.find_child(p1, i1) {
-                            if let Some(pt) = self.find_child(p0, i0) {
-                                let pt_cpu = slice[pt].cpu;
-                                for ip in 0..512u32 {
-                                    unsafe { nv_rs_uvm_write64(pt_cpu, ip * 8, 0) };
-                                }
-                            } else {
-                                let slot_off = u32::from(i0) * 16;
-                                let p0_cpu = slice[p0].cpu;
-                                unsafe {
-                                    nv_rs_uvm_write64(p0_cpu, slot_off, 0);
-                                    nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
-                                }
+            let i0 = self.indices(va).3;
+            let p0 = self.pde0(va);
+            let huge = p0.is_some_and(|p0| {
+                self.find_child(p0, i0).is_none()
+                    && self.slot_pte(p0, i0) & mmu_v2::PTE_VALID_TRUE != 0
+            });
+            match mmu_v2::unmap_step(va, length - cur, huge) {
+                mmu_v2::UnmapStep::Slot2m => {
+                    if let Some(p0) = p0 {
+                        if let Some(pt) = self.find_child(p0, i0) {
+                            let pt_cpu = self.pages.as_slice()[pt].cpu;
+                            for ip in 0..512u32 {
+                                unsafe { nv_rs_uvm_write64(pt_cpu, ip * 8, 0) };
                             }
+                        } else {
+                            self.clear_slot(p0, i0);
                         }
                     }
+                    cur += PAGE_2M;
                 }
-                cur += PAGE_2M;
-            } else {
-                self.unmap_page_4k(va);
-                cur += PAGE_4K;
+                mmu_v2::UnmapStep::Split => {
+                    if let Some(p0) = p0 {
+                        if !self.split_huge(p0, i0) {
+                            self.clear_slot(p0, i0);
+                        }
+                    }
+                    self.unmap_page_4k(va);
+                    cur += PAGE_4K;
+                }
+                mmu_v2::UnmapStep::Page4k => {
+                    self.unmap_page_4k(va);
+                    cur += PAGE_4K;
+                }
             }
         }
     }
@@ -854,6 +918,11 @@ impl Backend for KernelUvmBackend {
         }
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
+        // The RM VA space must be on this GPU (stock OTHER_DEVICE_FOUND)
+        let st = unsafe { rmapi_node::uvm_space_on_gpu(rm.client, rm.object, gpu_id) };
+        if st != status::OK {
+            return Ok(Err(st));
+        }
         if alloc_tree(token, gpu_id).is_none() {
             return Ok(Err(status::NO_MEMORY));
         }
@@ -1153,10 +1222,24 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
+        Ok(())
+    }
+
+    fn pin_external(
+        &mut self,
+        client: u32,
+        object: u32,
+    ) -> Result<Result<u32, NvStatus>, Unavailable> {
+        // Under the RM API node's lock, as `map_external` just checked the object.
+        Ok(unsafe { rmapi_node::uvm_pin_memory(client, object) })
+    }
+
+    fn unpin_external(&mut self, pin: u32) -> Result<(), Unavailable> {
+        unsafe { rmapi_node::uvm_unpin_memory(pin) };
         Ok(())
     }
 
@@ -1230,12 +1313,9 @@ impl Backend for KernelUvmBackend {
         );
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
-            if !tree.map_page_4k(
+            if !tree.write_pte_4k(
                 va + i * PAGE_4K,
-                descriptor + i * PAGE_4K,
-                video,
-                Protection::ReadWriteAtomic,
-                true,
+                mmu_v2::channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video),
             ) {
                 if i > 0 {
                     for j in 0..i {
@@ -1313,6 +1393,9 @@ impl Backend for KernelUvmBackend {
 
     #[inline(never)]
     fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
+        if !eager_pages_admit_now(length) {
+            return Ok(status::NO_MEMORY);
+        }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         Ok(table.alloc(owner, base, length))
@@ -1440,7 +1523,7 @@ impl Backend for KernelUvmBackend {
 
     #[inline(never)]
     fn managed_map_cpu_gpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
-        if length == 0 || !length.is_multiple_of(PAGE_4K) || length > MAX_MANAGED_BYTES {
+        if length == 0 || !length.is_multiple_of(PAGE_4K) || !eager_pages_admit_now(length) {
             return Ok(status::NO_MEMORY);
         }
         let vma = unsafe { *ptr::addr_of!(CURRENT_MMAP_VMA) };
@@ -1663,7 +1746,7 @@ impl Backend for KernelUvmBackend {
         if length == 0 {
             return Ok(());
         }
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
@@ -1695,6 +1778,24 @@ impl ManagedRange {
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+
+/// Semaphore pools and managed ranges allocate all their kernel pages at once. Admit
+/// `request` bytes only under the per-request cap and the host-RAM budget, counting the live
+/// pools and ranges (pending frees still hold their pages). Callers hold the UVM lock.
+#[inline(never)]
+fn eager_pages_admit_now(request: u64) -> bool {
+    let pools = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    let mut in_use = 0u64;
+    for p in pools.pools.iter().filter(|p| p.active) {
+        in_use = in_use.saturating_add(p.length);
+    }
+    for r in ranges.iter().filter(|r| r.active || r.pending_free) {
+        in_use = in_use.saturating_add(u64::from(r.pages) * PAGE_4K);
+    }
+    let budget = unsafe { nv_rs_uvm_eager_budget_bytes() };
+    nv_rs_core::uvm::va_space::eager_pages_admit(in_use, request, budget)
+}
 static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1750,10 +1851,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     let total_len = (pages as u64).saturating_mul(PAGE_4K);
     // 1. Unmap both 4 KiB and 2 MiB THP PDE0 entries before flushing TLB.
-    for tree in trees.iter() {
+    for tree in trees.iter_mut() {
         if tree.active && tree.owner == owner {
             tree.unmap_range(base, total_len);
         }
@@ -1809,18 +1910,40 @@ impl FaultPageMapper for ManagedFaultMapper {
         let va = fault.page_va;
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let trees_ro = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-        let Some(range) = table.iter().find(|r| {
-            r.active
-                && va >= r.base
-                && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-                && trees_ro.iter().any(|t| {
-                    t.active
-                        && (self.faulting_gpu_id == 0 || t.gpu_id == self.faulting_gpu_id)
-                        && (r.owner == 0 || t.owner == 0 || t.owner == r.owner)
-                })
-        }) else {
+        // The owner of the faulting channel's page tree, from the fault's instance pointer.
+        // Two processes may map managed memory at the same VA: the VA alone does not say whose.
+        let gpu = self.faulting_gpu_id;
+        let faulting_owner = if gpu == 0 {
+            None
+        } else {
+            unsafe { rmapi_node::fault_space(gpu, fault.inst_ptr) }.and_then(|token| {
+                trees_ro
+                    .iter()
+                    .find(|t| t.active && t.token == token && t.gpu_id == gpu)
+                    .map(|t| t.owner)
+                    .filter(|&owner| owner != 0)
+            })
+        };
+        let candidates = table
+            .iter()
+            .filter(|r| {
+                r.active
+                    && va >= r.base
+                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+                    && trees_ro.iter().any(|t| {
+                        t.active
+                            && (gpu == 0 || t.gpu_id == gpu)
+                            && (r.owner == 0 || t.owner == 0 || t.owner == r.owner)
+                    })
+            })
+            .map(|r| (r, r.owner));
+        let Some(range) =
+            nv_rs_core::uvm::replayable_faults::pick_fault_range(candidates, faulting_owner)
+        else {
             return FaultMapResult::Cancel;
         };
+        // Map only into the page trees of that owner.
+        let tree_owner = faulting_owner.unwrap_or(range.owner);
         let page_idx = ((va - range.base) / PAGE_4K) as usize;
         if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
             return FaultMapResult::Cancel;
@@ -1844,7 +1967,7 @@ impl FaultPageMapper for ManagedFaultMapper {
             if self.faulting_gpu_id != 0 && tree.gpu_id != self.faulting_gpu_id {
                 continue;
             }
-            if range.owner != 0 && tree.owner != 0 && tree.owner != range.owner {
+            if tree_owner != 0 && tree.owner != 0 && tree.owner != tree_owner {
                 continue;
             }
             {

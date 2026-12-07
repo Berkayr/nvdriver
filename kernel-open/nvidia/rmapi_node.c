@@ -22,6 +22,7 @@
 #include <linux/highmem.h>
 #include <linux/io.h>
 #include <linux/list.h>
+#include <linux/lockdep.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -90,6 +91,14 @@ struct nv_rs_rmapi_gpu {
     u32 pci_class;
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
+struct nv_rs_os_desc_pin {
+    u64 address;
+    u64 pages;
+    u64 token;
+    u32 status;
+    bool writable;
+    bool taken;
+};
 extern size_t nv_rs_rmapi_state_size(void);
 extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
@@ -104,10 +113,13 @@ extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t to
                                      u64 *address, size_t *length);
 extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
+extern bool nv_rs_rmapi_os_desc_request(u32 escape, const u8 *top, size_t len,
+                                        struct nv_rs_os_desc_pin *out);
 extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
-                               struct nv_rs_rmapi_write *writes, u32 *write_count);
+                               struct nv_rs_rmapi_write *writes, u32 *write_count,
+                               struct nv_rs_os_desc_pin *os_desc);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
@@ -220,10 +232,9 @@ extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
-/* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
- * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: this lock, then the UVM
- * lock. This lock is held across pin_user_pages (mmap_lock) and the UVM lock is taken under mmap_lock (the UVM .mmap
- * and vm_ops->close), so the UVM-first order closed a cycle through mmap_lock (see uvm_node.c). */
+/* The UVM node and GA10x code take this lock to change the object tables, use GSP-RM's RPC
+ * channel or access video memory through the BAR0 window. Acquire it before the UVM lock.
+ * The ioctl pins user pages before acquiring this lock. */
 void nv_rs_rmapi_node_lock(void);
 void nv_rs_rmapi_node_lock(void)
 {
@@ -1549,7 +1560,6 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
     size_t len;
     int rc = 0;
     bool has_active = false;
-    (void)file;
     (void)ppos;
 
     if (!nv_rs_rmapi_state)
@@ -1657,8 +1667,11 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
             init_pid = vpid;
         }
 
-        caller_uid = from_kuid_munged(&init_user_ns, current_euid());
-        has_cap = capable(CAP_SYS_NICE) || capable(CAP_SYS_ADMIN);
+        /* Privilege is the opener's (file->f_cred), not the writer's: the file is
+         * 0666, and a setuid writer on an inherited fd must not lend its rights. */
+        caller_uid = from_kuid_munged(&init_user_ns, file->f_cred->euid);
+        has_cap = file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) ||
+                  file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN);
         if (admin_desktop == 1 && !has_cap)
             return -EPERM;
 
@@ -1746,7 +1759,8 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         return rc ? rc : (ssize_t)count;
     }
 
-    if (!capable(CAP_SYS_NICE) && !capable(CAP_SYS_ADMIN))
+    if (!file_ns_capable(file, &init_user_ns, CAP_SYS_NICE) &&
+        !file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN))
         return -EPERM;
 
     if (strcmp(cmd, "auto") == 0 || strcmp(cmd, "desktop_boost") == 0 ||
@@ -2054,10 +2068,10 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address);
+                             u64 *address, u64 *owner);
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address);
+                                     s32 descriptor, u64 *address, u64 *owner);
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
@@ -3226,6 +3240,10 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     u32 cache = NV_RS_PINNED_RANGE_REFUSED, status = NV_RS_STATUS_INVALID_ADDRESS;
     bool ok;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
+
+#ifdef lockdep_assert_not_held
+    lockdep_assert_not_held(&nv_rs_rmapi_lock);
+#endif
 #ifdef FOLL_LONGTERM
     /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
     gup_flags |= FOLL_LONGTERM;
@@ -6790,15 +6808,16 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
  * device-node file and returns BAR1 + offset. Sub-page lengths/offsets (e.g. 0x200-byte
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
- * BAR1 physical offset to the caller. */
+ * BAR1 physical offset to the caller. *owner is the owner token of the file that holds the
+ * context, from the same fget: Rust keeps the frames until that file is released. */
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address)
+                             u64 *address, u64 *owner)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
     u64 aligned_off, aligned_len, io_phys = 0, user_addr = 0;
     u32 status = 0;
-    if (!address || !length)
+    if (!address || !owner || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     aligned_off = offset & PAGE_MASK;
     aligned_len = PAGE_ALIGN((offset & ~PAGE_MASK) + length);
@@ -6825,9 +6844,10 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (rc == 0)
+        if (rc == 0) {
             *address = user_addr;
-        else if (rc == 1)
+            *owner = context->owner;
+        } else if (rc == 1)
             status = NV_RS_STATUS_STATE_IN_USE;
         else
             status = NV_RS_STATUS_NO_MEMORY;
@@ -6847,7 +6867,7 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
  * segments contiguously into a single user VMA via per-segment remap_pfn_range(). */
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address)
+                                     s32 descriptor, u64 *address, u64 *owner)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
@@ -6856,7 +6876,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     u32 status = 0;
     size_t i;
 
-    if (!address || !extents || count == 0 || count > 65536)
+    if (!address || !owner || !extents || count == 0 || count > 65536)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     target = fget(descriptor);
     if (!target)
@@ -6927,6 +6947,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (rc == 0) {
             *address = first_user_addr;
+            *owner = context->owner;
             sc = NULL; /* ownership transferred to FileMappingLedger */
         } else if (rc == 1) {
             status = NV_RS_STATUS_STATE_IN_USE;
@@ -7673,6 +7694,23 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
     return owner;
 }
 
+/* The init-namespace TGID `pid` as the calling task's PID namespace sees it
+ * (stock os_find_ns_pid: pid_vnr), or 0 when that namespace cannot see it. */
+u32 nv_rs_rmapi_os_ns_pid(u32 pid);
+u32 nv_rs_rmapi_os_ns_pid(u32 pid)
+{
+    struct pid *p;
+    pid_t vnr = 0;
+    if (pid == 0 || pid > (u32)PID_MAX_LIMIT)
+        return 0;
+    rcu_read_lock();
+    p = find_pid_ns((pid_t)pid, &init_pid_ns);
+    if (p)
+        vnr = pid_vnr(p);
+    rcu_read_unlock();
+    return vnr > 0 ? (u32)vnr : 0;
+}
+
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context;
@@ -8327,6 +8365,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_request request;
     struct nv_rs_xfer xfer;
     struct nv_rs_rmapi_write writes[3];
+    struct nv_rs_os_desc_pin pp = {0};
     void __user *user;
     u8 top_buf[96];
     u8 params_buf[192];
@@ -8341,6 +8380,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
     u32 gpu_access;
     int result, step = 0;
+
+    BUILD_BUG_ON(sizeof(struct nv_rs_os_desc_pin) != 32);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, address) != 0);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, pages) != 8);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, token) != 16);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, status) != 24);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, writable) != 28);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
 
     result = nv_rs_plan(command, argument, NULL, &request);
     if (result == 1) {
@@ -8478,6 +8525,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             }
         }
     }
+    if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp))
+        pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
     if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
         result = -ERESTARTSYS;
         goto out;
@@ -8511,7 +8560,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     gpu_access = nv_rs_rmapi_gpu_access(&access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count);
+                                 nested, nested_len, writes, &write_count, &pp);
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -8581,6 +8630,8 @@ copy_top:
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, true);
     }
 out:
+    if (pp.token && !pp.taken)
+        nv_rs_rmapi_os_unlock_user_pages(pp.token);
     kvfree(nested);
     if (params && params != params_buf)
         kvfree(params);

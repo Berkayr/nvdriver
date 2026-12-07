@@ -31,6 +31,10 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
+/// Client handles the driver uses outside this server: the GSP-RM golden-context client
+/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
+pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
@@ -521,6 +525,30 @@ pub(crate) const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
     },
 ];
 
+/// `rmControlValidateClientPrivilegeAccess` for a user caller: an INTERNAL control is refused, a PRIVILEGED one
+/// needs admin, and one marked neither NON_PRIVILEGED nor PRIVILEGED is kernel-only. A control with an access right
+/// (RS_ACCESS_NICE) needs admin as in the GSP route `validate`, except SET_INTERLEAVE_LEVEL: the kernel adapter
+/// gates it before this (`on_interleave_request`, the CAP_SYS_NICE and desktop boost rules). Stock RM also grants
+/// RS_ACCESS_NICE to a CAP_SYS_NICE caller (`cliresAccessCallback`); `Caller` carries no such bit yet, so both
+/// routes are stricter there.
+#[inline(never)]
+fn user_control_access(method: &ControlMethod, admin: bool) -> Result<(), NvStatus> {
+    const PRIVILEGED: u32 = 0x4;
+    const NON_PRIVILEGED: u32 = 0x8;
+    const INTERNAL: u32 = 0x80;
+    let flags = method.flags;
+    if flags & INTERNAL != 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    if flags & (PRIVILEGED | NON_PRIVILEGED) == 0 || (flags & PRIVILEGED != 0 && !admin) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if method.access_right != 0 && !admin && !matches!(method.id, 0xa06c_0107 | 0xa06f_0109) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    Ok(())
+}
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
@@ -709,6 +737,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || src.is_some_and(|r| {
                 r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
             })
+    }
+    /// `ksmdbgssnConstruct_IMPL` (CPU-RM) for a `GT200_DEBUGGER` (`0x83de`) of a user: the debugged client
+    /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
+    /// rights on that object (`rsAccessCheckRights` RS_ACCESS_DEBUG, the share policy here).
+    #[inline(never)]
+    fn debugger_target(&self, caller: &Caller, root: u32, params: &[u8]) -> NvStatus {
+        let field = |at: usize| {
+            params
+                .get(at..at + 4)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let app = match field(4) {
+            0 => root,
+            handle => handle,
+        };
+        let object = field(8);
+        if !self.client_exists(app) {
+            return status::INVALID_CLIENT;
+        }
+        if object == app || self.object(app, object).is_none() {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if !self.may_dup_from(caller, app, object) {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
+        status::OK
     }
     /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
     /// this table holds it.
@@ -1116,7 +1170,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) {
+            if self.client_exists(request.root)
+                || matches!(
+                    request.root,
+                    INTERNAL_CLIENT_GOLDEN | INTERNAL_CLIENT_MODESET_VRAM
+                )
+            {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root
@@ -1248,6 +1307,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
+            }
+        }
+        if request.class == 0x83de && !caller.is_kernel() {
+            let st = self.debugger_target(caller, request.root, params);
+            if st != status::OK {
+                return st;
             }
         }
         // clientAssignResourceHandle (_nv019503rm).
@@ -1888,6 +1953,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         let synth;
+        let mut converter = false;
         // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
         // e.g. the event classes', differ between 580 and 615)
         let active = abi::current();
@@ -1935,6 +2001,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 param_size: request.params_size,
                 handler: 0,
             };
+            converter = true;
             &synth
         } else {
             return status::NOT_SUPPORTED;
@@ -1944,6 +2011,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
+        }
+        // The deprecated converters run the v2 command with kernel credentials.
+        if !converter && !caller.is_kernel() {
+            if let Err(status) = user_control_access(method, caller.admin) {
+                return status;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
