@@ -422,6 +422,21 @@ impl Default for PendingUnpins {
     }
 }
 
+/// Never drops a nonzero pin silently: `defer` queues it; if the queue refuses it (a full
+/// table, which the capacity invariant forbids), `release` tries to unpin it now; if that
+/// fails too, `leak` records it.
+pub fn defer_or_release<T: Copy + Default + PartialEq>(
+    pin: T,
+    defer: impl FnOnce(T) -> bool,
+    release: impl FnOnce(T) -> bool,
+    leak: impl FnOnce(T),
+) {
+    if pin == T::default() || defer(pin) || release(pin) {
+        return;
+    }
+    leak(pin);
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct DupedHandleSlot {
@@ -3105,6 +3120,54 @@ mod tests {
             released,
             (1..=MAX_UVM_DUPED_HANDLES as u32).collect::<std::vec::Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_pin_the_full_table_refuses_is_released_or_counted() {
+        let mut pending = PendingUnpins::new();
+        for pin in 1..=MAX_UVM_DUPED_HANDLES as u32 {
+            assert!(pending.push(pin));
+        }
+        let mut released = std::vec::Vec::new();
+        let mut leaked = std::vec::Vec::new();
+        // The table is full: the pin is released now.
+        defer_or_release(
+            u32::MAX,
+            |pin| pending.push(pin),
+            |pin| {
+                released.push(pin);
+                true
+            },
+            |pin| leaked.push(pin),
+        );
+        assert_eq!(released, [u32::MAX]);
+        assert!(leaked.is_empty());
+        // The release fails too: the pin is counted, not dropped.
+        defer_or_release(
+            u32::MAX - 1,
+            |pin| pending.push(pin),
+            |_| false,
+            |pin| leaked.push(pin),
+        );
+        assert_eq!(leaked, [u32::MAX - 1]);
+        // Room in the table: the pin is only deferred.
+        pending.drain(|_| {});
+        defer_or_release(
+            7,
+            |pin| pending.push(pin),
+            |_| panic!("released"),
+            |_| panic!("leaked"),
+        );
+        // The zero pin is no pin.
+        defer_or_release(
+            0u32,
+            |_| panic!("deferred"),
+            |_| panic!("released"),
+            |_| panic!("leaked"),
+        );
+        let mut deferred = std::vec::Vec::new();
+        pending.drain(|pin| deferred.push(pin));
+        assert_eq!(deferred, [7]);
     }
 
     #[test]

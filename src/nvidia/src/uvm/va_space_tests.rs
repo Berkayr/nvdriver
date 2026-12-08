@@ -188,6 +188,9 @@ impl Backend for Mock {
     fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
+        if let Some(("unmap_external", _)) = self.fail {
+            return Err(Unavailable("unmap_external"));
+        }
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
@@ -4377,6 +4380,44 @@ fn external_mappings_hold_their_rm_memory() {
         0
     );
     assert!(mock.pins.is_empty());
+}
+
+/// A hole punch takes the tail's reference before it unmaps the hole. When that unmap fails
+/// (`Unavailable`), the tail piece is never stored, so its reference must be dropped again.
+#[test]
+fn failed_hole_punch_unmap_drops_the_tail_pin() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    let (base, size) = (0x2_0000_0000u64, 0x40_0000u64);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    let route = ioctl::route_of(ioctl::UVM_UNMAP_EXTERNAL).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base + 0x10_0000);
+    put64(&mut block, 8, 0x10_0000);
+    block[0x10..0x20].copy_from_slice(&UUID_A);
+    mock.fail = Some(("unmap_external", status::OK));
+    let result = file.ioctl(
+        &ENV,
+        &mut mock,
+        ioctl::UVM_UNMAP_EXTERNAL,
+        &mut block,
+        MmTarget::NotUvm,
+    );
+    mock.fail = None;
+    assert!(result.is_err());
+    assert_eq!(mock.pins.len(), 1);
 }
 
 #[test]

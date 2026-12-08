@@ -1672,7 +1672,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 Ok(pin) => pin,
                 Err(failed) => return Ok(failed),
             };
-            backend.unmap_external(token, base, end - base + 1)?;
+            if let Err(error) = backend.unmap_external(token, base, end - base + 1) {
+                // The tail piece is not stored: drop its reference, keep the first error.
+                let _ = backend.unpin_external(tail_pin);
+                return Err(error);
+            }
             self.maps[first].end = base - 1;
             self.insert_map(
                 first + 1,

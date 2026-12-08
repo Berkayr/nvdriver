@@ -24,7 +24,9 @@ use nv_rs_core::uvm::interface_dispatch::{
     UvmInterfaceRegistry, NV_ERR_NOT_SUPPORTED,
 };
 #[cfg(not(nv_rs_edu_guest))]
-use nv_rs_core::uvm::interface_dispatch::{PendingUnpins, MAX_UVM_RETAINED_CHANNELS};
+use nv_rs_core::uvm::interface_dispatch::{
+    defer_or_release, PendingUnpins, MAX_UVM_RETAINED_CHANNELS,
+};
 
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
@@ -162,15 +164,36 @@ pub(crate) unsafe fn drain_pending_unpins() {
     }
 }
 
+/// Pins a full pending table refused and the bounded node wait could not release either.
+/// The capacity invariant above makes this stay 0. Node exit reports it (`pr_err`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) static UVM_UNPIN_LEAKS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
 /// The caller holds only the bridge lock and has released the slot that owned this pin.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn unpin_or_defer(pin: u32) {
     unsafe {
         if let Some(_node) = NodeTryGuard::try_once() {
             crate::rmapi_node::uvm_unpin_memory(pin);
-        } else {
-            (&mut *ptr::addr_of_mut!(PENDING_UNPINS)).push(pin);
+            return;
         }
+        defer_or_release(
+            pin,
+            |pin| {
+                let queued = (&mut *ptr::addr_of_mut!(PENDING_UNPINS)).push(pin);
+                debug_assert!(queued, "each duped-handle slot is released once per drain");
+                queued
+            },
+            |pin| {
+                NodeTryGuard::acquire()
+                    .map(|_node| crate::rmapi_node::uvm_unpin_memory(pin))
+                    .is_some()
+            },
+            |_| {
+                UVM_UNPIN_LEAKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            },
+        );
     }
 }
 
@@ -180,9 +203,24 @@ unsafe fn unpin_channel_or_defer(retained: u64) {
     unsafe {
         if let Some(_node) = NodeTryGuard::try_once() {
             crate::rmapi_node::uvm_unpin_channel(retained);
-        } else {
-            (&mut *ptr::addr_of_mut!(PENDING_CHANNEL_UNPINS)).push(retained);
+            return;
         }
+        defer_or_release(
+            retained,
+            |retained| {
+                let queued = (&mut *ptr::addr_of_mut!(PENDING_CHANNEL_UNPINS)).push(retained);
+                debug_assert!(queued, "each retained-channel slot is released once per drain");
+                queued
+            },
+            |retained| {
+                NodeTryGuard::acquire()
+                    .map(|_node| crate::rmapi_node::uvm_unpin_channel(retained))
+                    .is_some()
+            },
+            |_| {
+                UVM_UNPIN_LEAKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            },
+        );
     }
 }
 
