@@ -408,11 +408,8 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     user_data: usize,
 ) -> i32 {
     unsafe {
-        let ev = match kind {
-            1 => DispIrqEventKind::Hotplug,
-            2 => DispIrqEventKind::Vblank,
-            3 => DispIrqEventKind::RgLine,
-            _ => return -22,
+        let Some(ev) = DispIrqEventKind::from_u32(kind) else {
+            return -22;
         };
         let _guard = LockGuard::acquire();
         let slot = match irqs_mut().register(
@@ -488,11 +485,8 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
     head_or_dpy: u32,
     extra_unplug_mask: u32,
 ) -> u32 {
-    let ev = match kind {
-        1 => DispIrqEventKind::Hotplug,
-        2 => DispIrqEventKind::Vblank,
-        3 => DispIrqEventKind::RgLine,
-        _ => return 0,
+    let Some(ev) = DispIrqEventKind::from_u32(kind) else {
+        return 0;
     };
     unsafe {
         dispatch_irq_locked(
