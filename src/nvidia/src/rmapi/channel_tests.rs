@@ -64,6 +64,7 @@ pub(super) struct RecordingEngine {
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
+    pinned_userd_block_owner: Option<(u32, u64)>,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -96,6 +97,7 @@ impl Default for RecordingEngine {
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
+            pinned_userd_block_owner: None,
             instances: 0,
         }
     }
@@ -255,8 +257,17 @@ impl Engine for RecordingEngine {
         *word = *word & !clear | set;
         self.result("modify")
     }
-    fn userd_block_available(&self, _: u32, block: u32, _: u64) -> bool {
-        self.unavailable_userd_block != Some(block)
+    fn userd_block_available(&self, _: u32, block: u32, owner: u64) -> bool {
+        if self.unavailable_userd_block == Some(block) {
+            return false;
+        }
+        if let Some((pinned_block, pinned_owner)) = self.pinned_userd_block_owner
+            && pinned_block == block
+            && pinned_owner != owner
+        {
+            return false;
+        }
+        true
     }
 
     fn pascal_userd_slot(&self, _: u32, id: u32) -> Result<Option<(u64, u64)>, NvStatus> {
@@ -1398,7 +1409,8 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: false,
-                owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -2138,7 +2150,8 @@ fn work_submit_token_writes_the_notifier() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: false,
-                owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -3373,18 +3386,21 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
 #[test]
 fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     let route = include_str!("../../kernel/gsp_route.rs");
-    let map = fn_body(route, "map_dma_ga10x_no_flush");
-    let guard = map.split_whitespace().collect::<Vec<_>>().join(" ");
+    // upstream #838 split the map into `prepare_ga10x_dma_map` (checks) and `map_dma_ga10x`
+    // (PTE writes); both callers get `g` from `ga10x::get(map_gpu)`, so `g.gpu_id` is the target.
+    let prepare = fn_body(route, "prepare_ga10x_dma_map");
+    let guard = prepare.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(guard.contains(concat!(
         "if !dma_gpu_ok || (matches!(mem.backing, nv_rs_core::rmapi::memory::Backing::Video { .. }) ",
         "&& !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, g.gpu_id)) ",
-        "{ return Err((ST_INVALID_ARGUMENT, None, false, true)); }"
+        "{ return Err((ST_INVALID_ARGUMENT, None)); }"
     )));
-    assert_eq!(map.matches("usable_on_gpu(&mem,").count(), 1);
+    assert_eq!(prepare.matches("usable_on_gpu(&mem,").count(), 1);
+    let map = fn_body(route, "map_dma_ga10x");
     let (_, system) = map.split_once("Backing::System {").unwrap();
     let (system, user_pages) = system.split_once("Backing::UserPages {").unwrap();
     for arm in [system, user_pages] {
-        assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(map_gpu,"));
+        assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(g.gpu_id,"));
     }
 }
 
@@ -3403,16 +3419,24 @@ fn modeset_video_uses_pre_turing_allocation_settings() {
 #[test]
 fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let route = include_str!("../../kernel/gsp_route.rs");
-    let map = fn_body(route, "map_dma_ga10x_no_flush");
-    assert!(map.contains("memory::dma_map_read_only(&mem.backing, flags)"));
-    let map_flat = map.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prepare = fn_body(route, "prepare_ga10x_dma_map");
+    assert!(prepare.contains("memory::dma_map_read_only(&mem.backing, flags)"));
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The decision travels in `Ga10xDmaMap` from the checks to the PTE writes.
+    assert!(flat(prepare).contains("space, access_ro, }))"));
+    let map = fn_body(route, "map_dma_ga10x");
+    let map_flat = flat(map);
+    assert!(map_flat.contains("space, access_ro, .. } = *map;"));
     assert!(map_flat.contains(concat!(
         "let eff_ro = read_only || shared || access_ro || ",
         "node.classes.rusd.is_buffer(mem.gpu, pages);"
     )));
     assert!(map.contains("read_only || access_ro,"));
-    assert!(fn_body(route, "exec_mm_op").contains("map_dma_ga10x_no_flush("));
-    assert!(fn_body(route, "post_map_memory_dma").contains("map_dma_ga10x_no_flush("));
+    for caller in ["exec_mm_map", "post_map_memory_dma"] {
+        let body = fn_body(route, caller);
+        assert!(body.contains("prepare_ga10x_dma_map(") && body.contains("map_dma_ga10x("));
+    }
+    assert!(fn_body(route, "exec_mm_op").contains("exec_mm_map("));
     let mem = include_str!("../../kernel/ga10x_mem.rs");
     assert!(fn_body(mem, "map4k_range_sysmem_flags_tracked").contains("flags |= 1 << 6;"));
     let engine = include_str!("../../kernel/rmapi_engine.rs");
@@ -5718,7 +5742,8 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: true,
-                owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -6987,4 +7012,44 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
     assert!(channel::is_compute_mmio_class(0xc9c0));
     assert!(!channel::is_compute_mmio_class(0xc997));
     assert!(!channel::is_compute_mmio_class(0xc0c0));
+}
+
+#[test]
+fn pascal_userd_block_availability_uses_caller_file_owner() {
+    let mut world = World::bare();
+    // Create the client with a nonzero PID distinct from the RM control file owner so the
+    // server records `isolation_of(client) == Some(pid)` while `caller.owner` stays `0x1000`.
+    world.who.pid = 42;
+    let file_owner = world.who.owner;
+    assert_ne!(u64::from(world.who.pid), file_owner);
+    let client = world.root(file_owner);
+    world.client = client;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+    // Pin block 0 to the caller's RM control file owner (distinct from the isolation/PID key).
+    // Before #833, allocate_channel_id passed the isolation id (PID 42) to userd_block_available,
+    // which mismatched `file_owner` (0x1000) and forced every channel into a fresh block of 8.
+    world.engine.pinned_userd_block_owner = Some((0, file_owner));
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let ids: Vec<u32> = world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![0, 1]);
 }

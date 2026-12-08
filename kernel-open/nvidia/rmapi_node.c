@@ -721,7 +721,7 @@ void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned);
 void nv_rs_alloc_reg_release_charge(u64 charge, bool user_pinned);
 /* A record's own map charge first, a fresh admission for the rest: false when the rest does not fit, leaving the
  * record's reservation untouched. */
-bool nv_rs_alloc_reg_charge_map(void *alloc_ptr, u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
+bool nv_rs_alloc_reg_charge_map(u64 token, u64 pages, bool user_pinned, u64 pool_pages, u64 total_max,
                                 u64 mem_max, u64 *out_taken);
 /* A map charge that never reached a map: what the record named by `token` had reserved for it goes back to that
  * reservation, or to the budget when the record is gone. A token and not the record's address: the map outlives the
@@ -2185,6 +2185,30 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
         (void)nv_rs_pci_widen_dma(pci, bits);
         nv_rs_pci_put(pci);
     }
+}
+
+bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id)
+{
+    unsigned long flags;
+    struct nv_rs_pci *pci = NULL;
+    bool revoked = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id) {
+            if (nv_rs_rmapi_gpu_nodes[i].owner)
+                pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[i].owner);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (pci) {
+        revoked = nv_rs_pci_is_suspend_dma_revoked(pci);
+        nv_rs_pci_put(pci);
+    }
+    return revoked;
 }
 
 /* The pages the encoded addresses of a per-device DMA map occupy: one 8-byte address per page, so one page of the
@@ -6073,7 +6097,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
          * read. */
         user_pinned = alloc->user_pinned;
         map_pages = nv_rs_rmapi_dma_map_pages(alloc->count);
-        if (!nv_rs_alloc_reg_charge_map(alloc, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
+        if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -6423,7 +6447,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
          * reservation covers its first map (nv_rs_alloc_reg_charge_map). */
         user_pinned = alloc->user_pinned;
         map_pages = nv_rs_rmapi_dma_array_pages(alloc->count);
-        if (!nv_rs_alloc_reg_charge_map(alloc, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
+        if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_sysmem_pool_len(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -9412,8 +9436,12 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
+    if (owner) {
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        if (stop_err && dev)
+            dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
+                     stop_err);
+    }
     if (dev) {
         nv_rs_rmapi_allocs_unmap_dev(dev);
         nv_rs_uvm_unmap_gpu_dev(dev);
