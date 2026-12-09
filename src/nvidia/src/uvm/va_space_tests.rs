@@ -5235,3 +5235,96 @@ fn r620_userspace_on_r580_abi_uses_16_byte_uvm_free() {
     );
     assert_eq!(ioctl::get32(&block_24_ok, 0x10), 0);
 }
+
+#[test]
+fn r620_userspace_on_r580_abi_uses_12_byte_uvm_unregister_channel() {
+    let route_r620 = ioctl::route_for_file(true, ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+    assert_eq!((route_r620.size, route_r620.status), (0x0c, 0x08));
+    let route_r580 = ioctl::route_for_file(false, ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+    assert_eq!((route_r580.size, route_r580.status), (0x1c, 0x18));
+
+    let (mut r620_file, mut mock) = ready();
+    r620_file.set_r615_uvm_free(true);
+    mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x2345, 0x1000)])];
+    assert_eq!(
+        register_channel(
+            &mut r620_file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    mock.taken();
+
+    let mut block_12 = [0u8; 0x0c];
+    ioctl::put32(&mut block_12, 0, 0xc1d0_0001);
+    ioctl::put32(&mut block_12, 4, 0x60);
+    assert_eq!(
+        r620_file
+            .ioctl(
+                &ENV,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_CHANNEL,
+                &mut block_12,
+                MmTarget::NotUvm,
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(ioctl::get32(&block_12, 8), 0);
+    let log = mock.taken();
+    assert_eq!(log.first().map(String::as_str), Some("stop_channel 9060"));
+    assert_eq!(log.last().map(String::as_str), Some("release_channel 9060"));
+}
+
+/// `KernelFile::mmap` uses the same VMA rules as `File::mmap`; only the
+/// "is this a VA space" check differs.
+#[test]
+fn kernel_file_mmap_uses_the_shared_vma_rules() {
+    let mut file = KernelFile::<64, 40>::new();
+    let mut mock = Mock::default();
+    let vma = Vma {
+        start: 0x7e00_0000_0000,
+        end: 0x7e00_0010_0000,
+        offset: 0x7e00_0000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    // Before UVM_INITIALIZE: -EBADFD.
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(-77));
+    let mut init = vec![0u8; 0x10];
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &mut init,
+            false,
+            None
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    // The range is managed now: a second mapping is -EADDRINUSE.
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(-98));
+    // Same shared rules as File::mmap.
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &Vma { offset: 0, ..vma }),
+        Ok(-22)
+    );
+    assert_eq!(
+        file.mmap(
+            &MM_ENV,
+            &mut mock,
+            &Vma {
+                same_mm: false,
+                ..vma
+            }
+        ),
+        Ok(-95)
+    );
+}
