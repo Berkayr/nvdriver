@@ -331,7 +331,8 @@ class TestNodeLockOrder(unittest.TestCase):
         path = ROOT / "src/nvidia/kernel/ga10x_events.rs"
         source = without_comments(path.read_text(encoding="utf-8"))
         stop = dict(rust_functions(source))["stop"]
-        close = re.search(r"\bunsafe\s*\{\s*nv_rs_irq_close\(irq\)\s*\}\s*;", stop)
+        # The close may sit in an `if hardware_live` choice with nv_rs_irq_close_lost (upstream #777).
+        close = re.search(r"\bnv_rs_irq_close\(irq\)", stop)
         self.assertIsNotNone(close, "stop() must close the IRQ")
         closed = re.search(r"\bif\s+closed\s*\{", stop[close.end():])
         self.assertIsNotNone(closed, "stop() must check that IRQ teardown succeeded")
