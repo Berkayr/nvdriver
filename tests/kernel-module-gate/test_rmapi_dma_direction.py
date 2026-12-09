@@ -88,6 +88,17 @@ class RmapiDmaDirectionTests(unittest.TestCase):
             self.assertTrue(re.search(rf"\bdm->dir\s*=\s*{HELPER}\s*\(\s*alloc\s*\)\s*;", window),
                             f"record created at rmapi_node.c:{line} does not set dm->dir")
 
+    def test_cpu_writes_refuse_read_only_pins(self) -> None:
+        # The kernel's own CPU writes (notifier and semaphore surfaces) must not store into a read-only user pin,
+        # as the cmpxchg paths already refuse it.
+        for name in ("nv_rs_rmapi_os_kernel_write", "nv_rs_rmapi_os_kernel_cmpxchg_u64",
+                     "nv_rs_rmapi_os_kernel_cmpxchg_u32"):
+            body = body_of(self.src, re.compile(rf"^u32\s+{name}\s*\([^)]*\)\s*\{{", re.M))
+            self.assertTrue(body, f"{name} not found")
+            flat = re.sub(r"\s+", " ", body)
+            guard = re.search(r"if \(!alloc \|\|[^)]*\balloc->external_dma\b[^)]*\|\| !alloc->writable\)", flat)
+            self.assertTrue(guard, f"{name} must refuse !alloc->writable with the external_dma check")
+
     def test_every_map_unmap_and_sync_uses_the_record_direction(self) -> None:
         calls = 0
         for m in DMA_CALL.finditer(self.src):
