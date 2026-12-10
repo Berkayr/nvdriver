@@ -1382,6 +1382,9 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
+    if nv_rs_core::rmapi::abi::gss_legacy_privileged(cmd) && !admin {
+        return Err(ST_INSUFFICIENT_PERMISSIONS);
+    }
     if m.flags & RMCTRL_PRIVILEGED != 0
         && !admin
         && !nv_rs_core::rmapi::server::unprivileged_since_r615(cmd)
