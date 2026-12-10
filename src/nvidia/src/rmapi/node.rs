@@ -1739,16 +1739,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 compat_window,
                 ..
             } => {
-                // A non-admin class-0x3f client may allocate the register object for
-                // GL compatibility, but may only map the 64 KiB compatibility window;
-                // anything else would hand it the whole BAR0 read aperture.
+                // A non-admin class-0x3f client may allocate the register object (class flags
+                // 0x8103), but stock 580.178.04 (`_nv043676rm`) refuses all non-admin CPU
+                // mappings of a 0x3f BAR0 register window with `NV_ERR_PROTECTION_FAULT` (0x5f).
                 if compat_window && !caller.admin {
-                    let Some(end) = offset.checked_add(length) else {
-                        return status::INVALID_BASE;
-                    };
-                    if end > memory::LOCAL_PRIVILEGED_COMPAT_BYTES {
-                        return status::INSUFFICIENT_PERMISSIONS;
-                    }
+                    return status::PROTECTION_FAULT;
                 }
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {

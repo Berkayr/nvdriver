@@ -6002,7 +6002,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         &map_priv,
         &mut empty_map,
     );
-    assert_eq!(word(&map_r, 40), status::INSUFFICIENT_PERMISSIONS.0);
+    assert_eq!(word(&map_r, 40), status::PROTECTION_FAULT.0);
 
     // 7. Duplicated FERMI_VASPACE_A (0x90f1) handles share ONE extent set so virtual allocations
     //    through the original and duplicate handles cannot overlap.
@@ -9355,8 +9355,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
 
     // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it
-    // (the GL eglCreateContext path) but may only map the 64 KiB compatibility
-    // window, not the whole BAR0 aperture.
+    // (the GL eglCreateContext path), but stock 580.178.04 refuses all non-admin CPU
+    // mappings of 0x3f with PROTECTION_FAULT (0x5f) regardless of offset or length.
     assert_eq!(
         alloc_obj(
             &mut node,
@@ -9389,8 +9389,11 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         &mut [],
         &mut writes,
     );
-    assert_eq!(u32::from_le_bytes(reg_map[40..44].try_into().unwrap()), 0);
-    // Anything past the 64 KiB window is refused for the non-admin client.
+    assert_eq!(
+        u32::from_le_bytes(reg_map[40..44].try_into().unwrap()),
+        status::PROTECTION_FAULT.0
+    );
+    // Past 64 KiB is likewise refused with PROTECTION_FAULT for the non-admin client.
     let mut reg_high = [0u8; 56];
     reg_high[0..4].copy_from_slice(&uclient.to_le_bytes());
     reg_high[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -9409,7 +9412,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(
         u32::from_le_bytes(reg_high[40..44].try_into().unwrap()),
-        status::INSUFFICIENT_PERMISSIONS.0
+        status::PROTECTION_FAULT.0
     );
 
     // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
