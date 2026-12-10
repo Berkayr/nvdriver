@@ -13154,6 +13154,9 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        if bytes == 0 {
+            return status::OK;
+        }
         #[cfg(not(nv_rs_edu_guest))]
         match crate::gsp_route::zero_video(gpu, offset, bytes) {
             Some(true) => return status::OK,
@@ -13162,7 +13165,10 @@ impl Engine for LiveEnginePool {
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
+            #[cfg(nv_rs_edu_guest)]
             None => status::OK,
+            #[cfg(not(nv_rs_edu_guest))]
+            None => status::INVALID_STATE,
         }
     }
 
