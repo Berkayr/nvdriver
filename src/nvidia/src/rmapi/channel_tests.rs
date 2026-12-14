@@ -497,26 +497,19 @@ impl OsMemory for TestOs {
         self.video_maps.push((offset, length));
         Ok(0xd000_0000 + offset)
     }
-    fn map_video_owned(
-        &mut self,
-        gpu: u32,
-        offset: u64,
-        length: u64,
-        descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
-        let address = self.map_video(gpu, offset, length, descriptor)?;
-        Ok((address, self.file_owner))
+    fn map_owner(&mut self, _: i32) -> u64 {
+        self.file_owner
     }
-    fn map_video_scatter_owned(
+    fn map_video_scatter(
         &mut self,
         _: u32,
         extents: &[memory::Extent],
         _: i32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<u64, NvStatus> {
         for ext in extents {
             self.video_maps.push((ext.base, ext.last - ext.base + 1));
         }
-        Ok((0xd000_0000 + extents[0].base, self.file_owner))
+        Ok(0xd000_0000 + extents[0].base)
     }
     fn map_pascal_userd(
         &mut self,
@@ -1584,6 +1577,113 @@ fn compute_channel_image_carries_its_subcontext() {
 }
 
 #[test]
+fn channel_retains_every_installed_system_root_until_retirement() {
+    const SPACE_B: u32 = 0x5c00_0060;
+    const SHARE_B: u32 = 0x5c00_0061;
+    let mut world = World::new();
+    let client = world.client;
+    let mut params = [0; 0x38];
+    put(&mut params, 4, vaspace::FLAG_EXTERNALLY_OWNED);
+    assert_eq!(
+        world
+            .alloc(DEVICE, SPACE_B, vaspace::CLASS_VASPACE, &params)
+            .0,
+        0
+    );
+    let root_a = PageDir {
+        address: 0x1_0000_0000,
+        sysmem: true,
+        ..DIRECTORY
+    };
+    let root_b = PageDir {
+        address: 0x2_0000_0000,
+        ..root_a
+    };
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(root_a)),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE_B, Some(root_b)),
+        status::OK
+    );
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .alloc(
+                TSG,
+                SHARE_B,
+                channel::CLASS_SHARE,
+                &share_params(SPACE_B, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x2a4 + 16 * 0x3f), Some(1));
+    assert_eq!(world.engine.word(block, 0x2a4 + 16 * 0x3e), Some(2));
+
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    for (space, root) in [(SPACE, root_a), (SPACE_B, root_b)] {
+        assert_eq!(
+            world.node.classes.set_page_directory(client, space, None),
+            status::OK
+        );
+        assert!(world.node.classes.system_root_in_use(
+            world.node.classes.space_id_of(client, space),
+            GPU,
+            root.address
+        ));
+    }
+    assert_eq!(world.free(SHARE_B), 0);
+    assert!(world
+        .node
+        .classes
+        .system_root_in_use(0, GPU, root_b.address));
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    for root in [root_a, root_b] {
+        assert!(world.node.classes.system_root_in_use(0, GPU, root.address));
+    }
+
+    world.engine.fail = None;
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    for root in [root_a, root_b] {
+        assert!(!world.node.classes.system_root_in_use(0, GPU, root.address));
+    }
+}
+
+#[test]
 fn legacy_and_subcontext_modes_do_not_mix() {
     let mut world = World::new();
     // A copy-style group: its own address space, channels without a context share.
@@ -2113,6 +2213,7 @@ fn work_submit_token_writes_the_notifier() {
                 gpu_cacheable: false,
                 kernel_mapped: true,
                 shared: false,
+                pte_kind: 0,
             },
         },
     };
@@ -3443,7 +3544,10 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let native = fn_body(engine, "map_rm_default_sysmem");
     assert!(native.contains("page_count, read_only, true, false,"));
     let with_flags = fn_body(engine, "map_rm_default_sysmem_with_flags");
-    assert!(with_flags.contains("default_space_sysmem_pte(phys, read_only, volatile)"));
+    assert!(flat(with_flags)
+        .contains("start_page, page_count, 0, read_only, volatile, restore_sparse, )"));
+    let in_pdb = fn_body(engine, "map_sysmem_in_pdb_full");
+    assert!(flat(in_pdb).contains("APERTURE_SYSMEM_COHERENT, pte_kind, read_only, volatile, )"));
 }
 
 /// NVOS32 FREE (3, FREE_HANDLE_PROVIDED) and HW_FREE (20) name the handle to free; stock
@@ -3484,19 +3588,24 @@ fn ga10x_vid_heap_free_runs_the_route_free_hooks() {
     let pre = fn_body(route, "pre");
     let post = fn_body(route, "post");
     let pre_free = fn_body(route, "pre_free");
-    let post_free = fn_body(route, "post_free");
+    let rm_free_object = fn_body(route, "rm_free_object");
     assert!(pre_free.contains("free_memory_users("));
     assert!(pre_free.contains("pre_free_virtual_sparse("));
-    assert!(post_free.contains(".rm_free("));
-    assert!(post_free.contains("drop_subtree("));
-    assert!(post_free.contains("free_client("));
+    assert!(rm_free_object.contains(".rm_free("));
+    assert!(rm_free_object.contains("drop_subtree("));
     for body in [pre, post] {
         assert_eq!(body.matches("vid_heap_free_handle(top)").count(), 1);
     }
     assert!(pre.contains("pre_free(node, owner, client, rd(top, 4), object)"));
-    assert!(post.contains("post_free(node, root, None, object)"));
     assert_eq!(pre.matches("pre_free(node, owner,").count(), 2);
-    assert_eq!(post.matches("post_free(node, root,").count(), 2);
+    // NVOS32 +0x04 is the device, not the parent: the 0x4a free takes it from the mirror.
+    assert!(post.contains("if let Some(m) = find(root, object) {"));
+    assert!(post.contains("rm_free_object(&mut node.gpu_nice, root, m.parent, object, true)"));
+    assert_eq!(
+        post.matches("rm_free_object(&mut node.gpu_nice, root,")
+            .count(),
+        2
+    );
 }
 
 fn os_event(client: u32, fd: u32) -> [u8; 16] {
@@ -3820,6 +3929,54 @@ fn event_class_rules() {
     assert_eq!(world.node.classes.events.event_count(), count - 5);
     assert_eq!(world.free(client), 0);
     assert_eq!(world.node.classes.events.event_count(), 0);
+}
+
+/// An OS event on an `NV01_CONTEXT_DMA` (0x0002): 580.178.04 `ContextDma` is an `INotifier`, so
+/// the event registers against it and the registration goes with it (`CliDelObjectEvents`).
+#[test]
+fn event_on_a_context_dma_source() {
+    const CTXDMA: u32 = 0x5c00_00c0;
+    const EVENT: u32 = 0x5c00_00c1;
+    let mut world = World::new();
+    let client = world.client;
+    let who = world.who;
+    world.call(
+        &who,
+        event::ESC_ALLOC_OS_EVENT,
+        false,
+        &os_event(client, 0x24),
+        &[],
+        &mut [],
+    );
+    let mut top = [0u8; 0x30];
+    put(&mut top, 0, client);
+    put(&mut top, 4, CTXDMA);
+    put(&mut top, 8, EVENT);
+    put(&mut top, 12, 0x79);
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    // hParentClient 0 puts the event object under the client: it outlives its source.
+    for notifier_client in [client, 0] {
+        assert_eq!(world.alloc(DEVICE, CTXDMA, 0x0002, &[0u8; 0x20]).0, 0);
+        let params = event_params(notifier_client, 0, 0x24);
+        // A failed object insert takes the registration back.
+        world.node.classes.fail_entry_insert = true;
+        let (_, out, _) = world.call(&who, escape::RM_ALLOC, false, &top, &params, &mut []);
+        world.node.classes.fail_entry_insert = false;
+        assert_eq!(word(&out, 40), status::INSUFFICIENT_RESOURCES.0);
+        assert!(world.node.classes.events.event(client, EVENT).is_none());
+        let (result, out, _) = world.call(&who, escape::RM_ALLOC, false, &top, &params, &mut []);
+        assert_eq!((result, word(&out, 40)), (0, 0));
+        let registered = world.node.classes.events.event(client, EVENT).unwrap();
+        assert_eq!((registered.source, registered.notify_index), (CTXDMA, 0));
+        assert_eq!(world.free(CTXDMA), 0);
+        assert!(world.node.classes.events.event(client, EVENT).is_none());
+        assert_eq!(
+            world.node.server.object(client, EVENT).map(|o| o.parent),
+            (notifier_client == 0).then_some(client)
+        );
+    }
+    assert_eq!(world.free(EVENT), 0);
+    assert_eq!(world.free(client), 0);
 }
 
 /// The kernel node has no hardware side: after their parameter checks the channel classes
@@ -5737,6 +5894,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 gpu_cacheable: false,
                 kernel_mapped: false,
                 shared: false,
+                pte_kind: 0,
             },
         },
     };

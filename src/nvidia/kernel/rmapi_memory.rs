@@ -21,7 +21,7 @@ use nv_rs_core::rmapi::alloc_registry::{
 use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
-use crate::kernel_vec::KernelVec;
+use crate::kernel_vec::{AutoKernelVec, KernelVec};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
@@ -77,7 +77,6 @@ unsafe extern "C" {
         length: u64,
         descriptor: i32,
         address: *mut u64,
-        owner: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video_scatter(
         gpu_id: u32,
@@ -86,8 +85,19 @@ unsafe extern "C" {
         count: usize,
         descriptor: i32,
         address: *mut u64,
-        owner: *mut u64,
     ) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_map_video_dyn(
+        gpu_id: u32,
+        extents: *const Extent,
+        count: usize,
+        read_only: bool,
+        bar1_cookie: u64,
+        descriptor: i32,
+        address: *mut u64,
+    ) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_revoke_bar1_cookie(gpu_id: u32, bar1_cookie: u64);
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
     fn nv_rs_rmapi_os_kernel_map_register(
@@ -172,7 +182,10 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_dev_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
+    fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
@@ -216,6 +229,37 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
     {
         let _ = gpu;
         Ok(offset)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn map_video_dynamic_user(
+    gpu: u32,
+    pairs: &[(u64, u64)],
+    read_only: bool,
+    descriptor: i32,
+) -> Result<(u64, u64), NvStatus> {
+    let mut bar1_extents = AutoKernelVec::new();
+    let cookie = super::bar1_dynamic_map(gpu, pairs, read_only, true, &mut bar1_extents.0)?;
+    let mut address = 0u64;
+    // SAFETY: `bar1_extents` is live for the call duration; caller holds the RM API node mutex.
+    let rc = unsafe {
+        nv_rs_rmapi_os_map_video_dyn(
+            gpu,
+            bar1_extents.0.as_slice().as_ptr(),
+            bar1_extents.0.len(),
+            read_only,
+            cookie,
+            descriptor,
+            &mut address,
+        )
+    };
+    if rc == 0 {
+        Ok((address, cookie))
+    } else {
+        super::bar1_dynamic_unmap(gpu, cookie);
+        Err(NvStatus(rc))
     }
 }
 
@@ -371,9 +415,28 @@ impl OsMemory for KernelOs {
         let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
         (owner != 0).then_some(owner)
     }
+    fn map_owner(&mut self, descriptor: i32) -> u64 {
+        // SAFETY: plain value; the C helper validates the descriptor via fget/fput.
+        unsafe { nv_rs_rmapi_os_dev_fd_owner(descriptor) }
+    }
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         // SAFETY: plain value; the C helper looks the pid up under RCU.
         unsafe { nv_rs_rmapi_os_ns_pid(pid) }
+    }
+    fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, NvStatus> {
+        let mut token = 0u64;
+        // SAFETY: `token` is a live local out-pointer; node mutex is held; C helper validates `fd`
+        // via `fget` against `nv_rs_caps_fops` and retains a `struct file *` ref on `NV_OK`.
+        match unsafe { nv_rs_rmapi_os_acquire_cap(minor, fd, &mut token) } {
+            0 => Ok(token),
+            err => Err(NvStatus(err)),
+        }
+    }
+    fn release_cap(&mut self, token: u64) {
+        if token != 0 {
+            // SAFETY: `token` was returned by `nv_rs_rmapi_os_acquire_cap` and released at most once.
+            unsafe { nv_rs_rmapi_os_release_cap(token) };
+        }
     }
     /// BAR1 video-memory mapping (`0x40` video memory / USERD).
     fn map_video(
@@ -383,35 +446,32 @@ impl OsMemory for KernelOs {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
-        self.map_video_owned(gpu, offset, length, descriptor)
-            .map(|(address, _)| address)
+        let mut address = 0u64;
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
+        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // descriptor whose device node is not `gpu`.
+        match unsafe {
+            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
+        } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
     }
-    /// [`Self::map_video`], and the owner token of the device file that holds the record.
-    fn map_video_owned(
+    fn map_video_with_cookie(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
+        read_only: bool,
         descriptor: i32,
     ) -> Result<(u64, u64), NvStatus> {
-        let mut address = 0u64;
-        let mut owner = 0u64;
-        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
-        // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
-        // descriptor whose device node is not `gpu`.
-        match unsafe {
-            nv_rs_rmapi_os_map_video(
-                gpu,
-                bar1_offset,
-                length,
-                descriptor,
-                &mut address,
-                &mut owner,
-            )
-        } {
-            0 => Ok((address, owner)),
-            error => Err(NvStatus(error)),
+        #[cfg(not(nv_rs_edu_guest))]
+        if super::bar1_dynamic_active(gpu) {
+            return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor);
         }
+        let _ = read_only;
+        self.map_video(gpu, offset, length, descriptor)
+            .map(|addr| (addr, 0))
     }
     /// A kernel CPU mapping of the BAR1 window for a kernel client (`nvidia-modeset`): the
     /// original's kernel `nv_map_memory` entry point ioremaps the aperture, where the user
@@ -425,6 +485,31 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    fn kernel_map_video_with_cookie(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        read_only: bool,
+    ) -> Result<(u64, u64), NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if super::bar1_dynamic_active(gpu) {
+            let (bar1_offset, cookie) =
+                super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
+            let mut address = 0u64;
+            match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) }
+            {
+                0 => return Ok((address, cookie)),
+                error => {
+                    super::bar1_dynamic_unmap(gpu, cookie);
+                    return Err(NvStatus(error));
+                }
+            }
+        }
+        let _ = read_only;
+        self.kernel_map_video(gpu, offset, length)
+            .map(|addr| (addr, 0))
+    }
     /// BAR1 scatter-gather video-memory mapping (`scatter_id != 0`).
     fn map_video_scatter(
         &mut self,
@@ -432,18 +517,7 @@ impl OsMemory for KernelOs {
         extents: &[Extent],
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
-        self.map_video_scatter_owned(gpu, extents, descriptor)
-            .map(|(address, _)| address)
-    }
-    /// [`Self::map_video_scatter`], and the owner token of the device file.
-    fn map_video_scatter_owned(
-        &mut self,
-        gpu: u32,
-        extents: &[Extent],
-        descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
         let mut address = 0u64;
-        let mut owner = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
         if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
             // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
@@ -486,12 +560,43 @@ impl OsMemory for KernelOs {
                 extents.len(),
                 descriptor,
                 &mut address,
-                &mut owner,
             )
         } {
-            0 => Ok((address, owner)),
+            0 => Ok(address),
             error => Err(NvStatus(error)),
         }
+    }
+    fn map_video_scatter_with_cookie(
+        &mut self,
+        gpu: u32,
+        extents: &[Extent],
+        read_only: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if super::bar1_dynamic_active(gpu) {
+            let mut pairs = KernelVec::new();
+            for ext in extents {
+                if ext.last < ext.base {
+                    pairs.clear_and_free();
+                    return Err(status::INVALID_ARGUMENT);
+                }
+                let Some(seg_len) = (ext.last - ext.base).checked_add(1) else {
+                    pairs.clear_and_free();
+                    return Err(status::INVALID_ARGUMENT);
+                };
+                if pairs.push((ext.base, seg_len)).is_none() {
+                    pairs.clear_and_free();
+                    return Err(status::NO_MEMORY);
+                }
+            }
+            let res = map_video_dynamic_user(gpu, pairs.as_slice(), read_only, descriptor);
+            pairs.clear_and_free();
+            return res;
+        }
+        let _ = read_only;
+        self.map_video_scatter(gpu, extents, descriptor)
+            .map(|addr| (addr, 0))
     }
     fn kernel_unmap_video(&mut self, _gpu: u32, address: u64) {
         // SAFETY: `address` was returned by `kernel_map_video` and is unmapped once.
@@ -534,6 +639,28 @@ impl OsMemory for KernelOs {
         unsafe { nv_rs_rmapi_os_unmap_pascal_userd(cookie) };
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn unmap_video_cookie(&mut self, gpu: u32, _address: u64, bar1_cookie: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if bar1_cookie != 0 {
+            // Revoke user VMA and any unconsumed fd context synchronously BEFORE freeing
+            // dynamic BAR1 PTEs/VA so no stale CPU VMA can alias a recycled BAR1 VA span.
+            unsafe { nv_rs_rmapi_os_revoke_bar1_cookie(gpu, bar1_cookie) };
+            super::bar1_dynamic_unmap(gpu, bar1_cookie);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, bar1_cookie);
+    }
+    fn bar1_aperture_stats(&self, gpu: u32) -> Option<(u64, u64)> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            super::bar1_dynamic_stats(gpu)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            None
+        }
+    }
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(
         &mut self,
@@ -693,6 +820,32 @@ impl OsMemory for KernelOs {
             0 => Ok(phys),
             error => Err(NvStatus(error)),
         }
+    }
+    fn kernel_video_phys_with_cookie(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        read_only: bool,
+    ) -> Result<(u64, u64), NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if super::bar1_dynamic_active(gpu) {
+            let (bar1_offset, cookie) =
+                super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
+            let mut phys = 0u64;
+            match unsafe {
+                nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys)
+            } {
+                0 => return Ok((phys, cookie)),
+                error => {
+                    super::bar1_dynamic_unmap(gpu, cookie);
+                    return Err(NvStatus(error));
+                }
+            }
+        }
+        let _ = read_only;
+        self.kernel_video_phys(gpu, offset, length)
+            .map(|phys| (phys, 0))
     }
     fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
         let mut val = 0u64;
@@ -1663,14 +1816,11 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_push(page: *mut c_void) -> bool {
     }
 }
 
-/// Transfers up to 32 hottest pages into caller-owned output storage.
+/// Transfers up to `limit` hottest pages into caller-owned output storage.
 /// The C caller holds the pool mutex and clears every returned page outside it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(
-    out: *mut *mut c_void,
-    limit: u32,
-) -> u32 {
-    if out.is_null() || limit == 0 || limit > 32 {
+pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(out: *mut *mut c_void, limit: u32) -> u32 {
+    if out.is_null() || limit == 0 {
         return 0;
     }
     let pool = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL) };

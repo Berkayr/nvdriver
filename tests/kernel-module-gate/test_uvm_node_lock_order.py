@@ -145,6 +145,41 @@ def check_read_order(source):
     return checked, offenders
 
 
+NODE_GUARDS = (
+    r"\blet\s+Some\((\w+)\)\s*=\s*" + BUSY_GUARD.pattern + r"\s*;",
+    r"\blet\s+(\w+)\s*=\s*(?:unsafe\s*\{\s*)?(?:crate::rmapi_node::)?RmapiNodeLockGuard::acquire\(\)\s*\}?\s*;",
+)
+
+
+def node_locked_functions(source):
+    """Functions whose every call site runs under the node mutex: a live node guard in the caller,
+    the RM closure of a teardown entry point, or a caller that is itself locked at every site."""
+    functions = dict(rust_functions(source))
+    rm_closures = {}
+    for name, body in function_bodies(source).items():
+        if name in RM_STEP:
+            args = teardown_arguments(body)
+            if len(args) == 4 and body.find(args[2]) >= 0:
+                start = body.find(args[2])
+                rm_closures[f"nv_rs_uvm_iface_{name}"] = (start, start + len(args[2]))
+    locked = set()
+    while True:
+        added = False
+        for helper in set(functions) - locked:
+            sites = [(caller, site) for caller, body in functions.items() if caller != helper
+                     for site in re.finditer(rf"\b{helper}\s*\(", body)]
+            if not sites:
+                continue
+            if all(caller in locked
+                   or any(guard_covers(functions[caller], guard, site) for guard in NODE_GUARDS)
+                   or (caller in rm_closures and rm_closures[caller][0] <= site.start() < rm_closures[caller][1])
+                   for caller, site in sites):
+                locked.add(helper)
+                added = True
+        if not added:
+            return {name: functions[name] for name in locked}
+
+
 def teardown_arguments(body):
     """Split the helper arguments at commas outside nested calls, blocks and closure parameters."""
     calls = list(re.finditer(r"\brun_teardown\s*\(", body))
@@ -293,22 +328,37 @@ class TestNodeLockOrder(unittest.TestCase):
                     args = teardown_arguments(body)
                     self.assertTrue(len(args) == 4 and len(call.findall(args[2])) == len(calls),
                                     f"{name} must call {operation} in the node-locked RM closure")
-        all_calls = re.findall(r"\b(?:" + "|".join(RM_STEP.values()) + r")\s*\(", self.source)
-        self.assertEqual(covered, len(all_calls), "Unchecked bridge call site")
+        operation = re.compile(r"\b(?:" + "|".join(RM_STEP.values()) + r")\s*\(")
+        # Helpers that make the RM call for callers holding the node mutex at every call site.
+        locked = node_locked_functions(self.source)
+        covered += sum(len(operation.findall(body)) for name, body in locked.items() if name not in self.bodies)
+        self.assertEqual(covered, len(operation.findall(self.source)), "Unchecked bridge call site")
+
+    def test_unguarded_helper_call_is_detected(self):
+        helper = "set_duplicated_page_directory"
+        self.assertIn(helper, node_locked_functions(self.source))
+        body = self.bodies["set_page_directory"]
+        statement = r"let\s+Some\(\w+\)\s*=\s*NodeTryGuard::acquire\(\)\s*else\s*\{[^{}]*\};"
+        mutated, count = re.subn(statement, "", body, count=1)
+        self.assertEqual(count, 1)
+        self.assertNotIn(helper, node_locked_functions(self.source.replace(body, mutated, 1)))
 
     def test_access_bits_buffer_holds_node_mutex(self):
         source = without_comments((ROOT / "src/nvidia/kernel/gsp_bringup.rs").read_text(encoding="utf-8"))
+        names = {"access_bits_buf_alloc", "access_bits_buf_free_for_session", "access_bits_buf_dump"}
         checked = set()
         for name, body in rust_functions(source):
-            if name not in ("access_bits_buf_alloc", "access_bits_buf_free", "access_bits_buf_dump"):
+            if name not in names:
                 continue
-            call = re.search(r"\bengine\s*\.\s*rm_\w+\s*\(", body)
+            # The free sends its RPC through `session.free_access_bits(.., send_access_bits_free)`.
+            call = re.search(r"\bengine\s*\.\s*rm_\w+\s*\("
+                             r"|\bsession\s*\.\s*free_access_bits\s*\([^()]*\bsend_access_bits_free\s*\)", body)
             if call:
                 checked.add(name)
                 binding = r"\blet\s+(\w+)\s*=\s*NodeLockGuard::acquire\(\)\s*;"
                 self.assertTrue(guard_covers(body, binding, call),
                                 f"{name} needs a live node guard at its first engine RM call")
-        self.assertEqual(checked, {"access_bits_buf_alloc", "access_bits_buf_free", "access_bits_buf_dump"})
+        self.assertEqual(checked, names)
 
     def test_release_holds_node_mutex(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_release")

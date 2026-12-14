@@ -238,6 +238,19 @@ pub const fn make_sked_reflected_pte() -> u64 {
     PTE_VALID_TRUE | (PTE_KIND_SMSKED_MESSAGE << 56)
 }
 
+/// The 4 KiB PTE of page `page` (0..512) of the 2 MiB window that the 2 MiB PTE `pte_2m` maps: the same
+/// aperture, volatile, read-only, atomic, privilege, peer and kind bits, the address advanced by `page` pages.
+/// Stock builds 2 MiB and 4 KiB PTEs with the same `tree->hal->make_pte` (580.178.04 uvm_va_block.c:6576 in
+/// `block_gpu_pte_write_2m`, :6208 in `block_gpu_pte_write_4k`), `make_pte_pascal` (uvm_pascal_mmu.c:244-311),
+/// whose address field holds `phys >> 12` from bit 8 for every aperture (`ADDRESS_SYS` 53:8, `ADDRESS_VID` 32:8).
+/// A 2 MiB-aligned address leaves bits 16:8 zero, so OR-ing the page index in equals `make_pte` of
+/// `phys + page * 4 KiB`: the PTE a split writes for a page it leaves unchanged
+/// (`block_gpu_pte_big_split_write_4k`, uvm_va_block.c:6238).
+#[inline]
+pub const fn split_2m_pte(pte_2m: u64, page: usize) -> u64 {
+    pte_2m | ((page as u64 & 0x1ff) << 8)
+}
+
 /// Exact `make_sparse_pte_pascal`: `VALID_FALSE | VOL_TRUE`.
 #[inline]
 pub const fn make_sparse_pte() -> u64 {
@@ -284,104 +297,11 @@ pub const fn decode_external_attrs(
     (prot, cached)
 }
 
-/// What a page-tree unmap does at `va` with `remaining` bytes still to unmap. `huge`: the PDE0
-/// slot of `va` holds a 2 MiB PTE (no 4K table under it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnmapStep {
-    /// Clear the whole PDE0 slot (or every PTE of the 4K table under it), then go 2 MiB on.
-    Slot2m,
-    /// The range covers only part of a 2 MiB PTE: split it into a 4K table with the same 512
-    /// pages first (stock `uvm_ext_gpu_map_split` / `uvm_page_table_range` split), then clear the
-    /// 4K page, then go 4K on.
-    Split,
-    /// Clear one 4K PTE, then go 4K on.
-    Page4k,
-}
-
-/// [`UnmapStep`] for `va`.
-#[inline]
-pub const fn unmap_step(va: u64, remaining: u64, huge: bool) -> UnmapStep {
-    if va & (PAGE_2M - 1) == 0 && remaining >= PAGE_2M {
-        UnmapStep::Slot2m
-    } else if huge {
-        UnmapStep::Split
-    } else {
-        UnmapStep::Page4k
-    }
-}
-
-/// The 4K PTE of page `index` (0..512) of the 2 MiB PTE `pte`: the same flags, the address
-/// `index` pages on. `v3`: `pte` is in MMU version 3 format (address page in bits 12 up),
-/// else version 2 (bits 8 up). A 2 MiB PTE's page number has its low 9 bits clear, so the add
-/// never carries out of the address field.
-#[inline]
-pub const fn huge_pte_subpage(pte: u64, index: u64, v3: bool) -> u64 {
-    pte + ((index & 0x1ff) << if v3 { 12 } else { 8 })
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
-
-    /// A partial unmap of a 2 MiB PTE splits it; it is never a 4K no-op.
-    #[test]
-    fn unmap_step_splits_a_partly_unmapped_huge_pte() {
-        let x = 0x2_0000_0000u64;
-        // map [X, X+2M) as one 2 MiB PTE, then unmap [X, X+2M-4K): every step is inside the slot
-        assert_eq!(unmap_step(x, PAGE_2M - PAGE_4K, true), UnmapStep::Split);
-        // then the last 4K page alone
-        assert_eq!(
-            unmap_step(x + PAGE_2M - PAGE_4K, PAGE_4K, true),
-            UnmapStep::Split
-        );
-        // a 4K step in a slot with a 4K table: one PTE
-        assert_eq!(unmap_step(x + PAGE_4K, PAGE_4K, false), UnmapStep::Page4k);
-        // an aligned full 2 MiB step clears the slot, huge or not
-        assert_eq!(unmap_step(x, PAGE_2M, true), UnmapStep::Slot2m);
-        assert_eq!(unmap_step(x, 3 * PAGE_2M, false), UnmapStep::Slot2m);
-        // unaligned start with 2 MiB or more left: still inside the slot
-        assert_eq!(unmap_step(x + PAGE_4K, PAGE_2M, true), UnmapStep::Split);
-    }
-
-    /// The 512 PTEs a split writes map the same pages with the same flags as the 2 MiB PTE.
-    #[test]
-    fn huge_pte_subpages_map_the_same_pages() {
-        let phys = 0x1_2340_0000u64; // 2 MiB aligned
-        for (is_video, prot, cached, kind) in [
-            (true, Protection::ReadWriteAtomic, true, 0x06),
-            (false, Protection::ReadOnly, false, PTE_KIND_PITCH),
-        ] {
-            let huge = make_pte_4k_kind(phys, is_video, prot, cached, kind);
-            for index in [0u64, 1, 2, 255, 511] {
-                let want = make_pte_4k_kind(phys + index * PAGE_4K, is_video, prot, cached, kind);
-                assert_eq!(
-                    huge_pte_subpage(huge, index, false),
-                    want,
-                    "v2 page {index}"
-                );
-                // version 3: the converted 2 MiB PTE splits into the converted 4K PTEs
-                assert_eq!(
-                    huge_pte_subpage(super::super::mmu_v3::from_v2_pte(huge), index, true),
-                    super::super::mmu_v3::from_v2_pte(want),
-                    "v3 page {index}"
-                );
-            }
-        }
-        // a peer 2 MiB PTE keeps its peer id
-        let huge = make_pte_peer_4k_kind(phys, 3, Protection::ReadWrite, false, PTE_KIND_PITCH);
-        assert_eq!(
-            huge_pte_subpage(huge, 7, false),
-            make_pte_peer_4k_kind(
-                phys + 7 * PAGE_4K,
-                3,
-                Protection::ReadWrite,
-                false,
-                PTE_KIND_PITCH
-            )
-        );
-    }
 
     #[test]
     fn channel_resource_ptes_are_privileged_and_priv_maps_read_only() {
