@@ -20189,9 +20189,9 @@ mod pr10_tests {
                 length: u64,
                 read_only: bool,
                 _: i32,
-            ) -> Result<(u64, u64), NvStatus> {
+            ) -> Result<(u64, u64, u64), NvStatus> {
                 let (bar1_off, cookie) = self.reserve_one(offset, length, read_only)?;
-                Ok((BAR1_PHYS + bar1_off, cookie))
+                Ok((BAR1_PHYS + bar1_off, cookie, 0))
             }
             fn kernel_map_video_with_cookie(
                 &mut self,

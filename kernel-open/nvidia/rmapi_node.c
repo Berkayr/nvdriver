@@ -2190,10 +2190,10 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address);
+                             u64 *address, u64 *owner);
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address);
+                                     s32 descriptor, u64 *address, u64 *owner);
 u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents, size_t count,
                                  bool read_only, u64 bar1_cookie, s32 descriptor, u64 *address);
 void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie);
@@ -7439,13 +7439,13 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
  * BAR1 physical offset to the caller. *owner is the owner token of the file that holds the
  * context, from the same fget: Rust keeps the frames until that file is released. */
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address)
+                             u64 *address, u64 *owner)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
     u64 aligned_off, aligned_len, io_phys = 0, user_addr = 0;
     u32 status = 0;
-    if (!address || !length)
+    if (!address || !owner || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     aligned_off = offset & PAGE_MASK;
     aligned_len = PAGE_ALIGN((offset & ~PAGE_MASK) + length);
@@ -7469,14 +7469,18 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                                              aligned_off, aligned_len, offset,
                                              &io_phys, &user_addr)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else if (!context->owner) {
+        /* No owner token: nothing could key the pin, so no record is made. */
+        status = NV_RS_STATUS_INVALID_STATE;
     } else {
         int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (rc == 0)
+        if (rc == 0) {
             *address = user_addr;
-        else if (rc == 1)
+            *owner = context->owner;
+        } else if (rc == 1)
             status = NV_RS_STATUS_STATE_IN_USE;
         else
             status = NV_RS_STATUS_NO_MEMORY;
@@ -7571,7 +7575,7 @@ static u32 nv_rs_build_bar1_scatter(const struct nv_rs_rmapi_file *context, u64 
  * segments contiguously into a single user VMA via per-segment remap_pfn_range(). */
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address)
+                                     s32 descriptor, u64 *address, u64 *owner)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
@@ -7579,7 +7583,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     u64 total_aligned = 0, first_user_addr = 0;
     u32 status;
 
-    if (!address || !extents || count == 0 || count > 65536)
+    if (!address || !owner || !extents || count == 0 || count > 65536)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     target = fget(descriptor);
     if (!target)
@@ -7594,6 +7598,11 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         fput(target);
         return NV_RS_STATUS_STATE_IN_USE;
     }
+    if (!context->owner) {
+        /* No owner token: nothing could key the pin, so no record is made. */
+        fput(target);
+        return NV_RS_STATUS_INVALID_STATE;
+    }
     status = nv_rs_build_bar1_scatter(context, bar1_base, extents, count, &sc,
                                       &total_aligned, &first_user_addr);
     if (status == 0) {
@@ -7603,6 +7612,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (rc == 0) {
             *address = first_user_addr;
+            *owner = context->owner;
             sc = NULL; /* ownership transferred to FileMappingLedger */
         } else if (rc == 1) {
             status = NV_RS_STATUS_STATE_IN_USE;
@@ -8361,14 +8371,6 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 {
     return nv_rs_rmapi_fd_owner(descriptor, true);
-}
-
-/* The file that holds the mmap record of a BAR1 map: the record outlives the unmap and the
- * free of the object, so its owner token keys the pin that keeps the memory. */
-u64 nv_rs_rmapi_os_dev_fd_owner(s32 descriptor);
-u64 nv_rs_rmapi_os_dev_fd_owner(s32 descriptor)
-{
-    return nv_rs_rmapi_fd_owner(descriptor, false);
 }
 
 /* The init-namespace TGID `pid` as the calling task's PID namespace sees it

@@ -1619,7 +1619,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         None => return status::INSUFFICIENT_RESOURCES,
                     }
                 };
-                let owner = pin.map_or(0, |_| os.map_owner(descriptor));
                 let (address, userd_cookie, bar1_cookie) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
@@ -1635,7 +1634,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     match os
                         .map_video_scatter_with_cookie(object.gpu, extents, read_only, descriptor)
                     {
-                        Ok((address, cookie)) => {
+                        Ok((address, cookie, owner)) => {
                             if let (Some(slot), true) = (pin, owner != 0) {
                                 self.classes.memory.commit_cpu_map_pin(
                                     slot,
@@ -1676,7 +1675,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     };
                     match os.map_video_with_cookie(object.gpu, phys, length, read_only, descriptor)
                     {
-                        Ok((address, cookie)) => {
+                        Ok((address, cookie, owner)) => {
                             if let (Some(slot), true) = (pin, owner != 0) {
                                 self.classes
                                     .memory

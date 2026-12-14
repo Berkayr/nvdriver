@@ -497,19 +497,28 @@ impl OsMemory for TestOs {
         self.video_maps.push((offset, length));
         Ok(0xd000_0000 + offset)
     }
-    fn map_owner(&mut self, _: i32) -> u64 {
-        self.file_owner
+    fn map_video_with_cookie(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        _: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64, u64), NvStatus> {
+        let address = self.map_video(gpu, offset, length, descriptor)?;
+        Ok((address, 0, self.file_owner))
     }
-    fn map_video_scatter(
+    fn map_video_scatter_with_cookie(
         &mut self,
         _: u32,
         extents: &[memory::Extent],
+        _: bool,
         _: i32,
-    ) -> Result<u64, NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         for ext in extents {
             self.video_maps.push((ext.base, ext.last - ext.base + 1));
         }
-        Ok(0xd000_0000 + extents[0].base)
+        Ok((0xd000_0000 + extents[0].base, 0, self.file_owner))
     }
     fn map_pascal_userd(
         &mut self,

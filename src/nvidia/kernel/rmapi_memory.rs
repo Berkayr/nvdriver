@@ -77,6 +77,7 @@ unsafe extern "C" {
         length: u64,
         descriptor: i32,
         address: *mut u64,
+        owner: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video_scatter(
         gpu_id: u32,
@@ -85,6 +86,7 @@ unsafe extern "C" {
         count: usize,
         descriptor: i32,
         address: *mut u64,
+        owner: *mut u64,
     ) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_map_video_dyn(
@@ -182,7 +184,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
-    fn nv_rs_rmapi_os_dev_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_release_cap(token: u64);
@@ -229,6 +230,75 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
     {
         let _ = gpu;
         Ok(offset)
+    }
+}
+
+/// [`OsMemory::map_video`], and the owner token of the device file that holds the record.
+fn map_video_owned(gpu: u32, offset: u64, length: u64, descriptor: i32) -> Result<(u64, u64), NvStatus> {
+    let mut address = 0u64;
+    let mut owner = 0u64;
+    let bar1_offset = bar1_window_offset(gpu, offset, length)?;
+    // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
+    // descriptor whose device node is not `gpu`.
+    match unsafe {
+        nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address, &mut owner)
+    } {
+        0 => Ok((address, owner)),
+        error => Err(NvStatus(error)),
+    }
+}
+
+/// [`OsMemory::map_video_scatter`], and the owner token of the device file.
+fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Result<(u64, u64), NvStatus> {
+    let mut address = 0u64;
+    let mut owner = 0u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
+        // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
+        return Err(status::NOT_SUPPORTED);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    let bar1_base = super::bar1_identity_base(gpu);
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let id_bytes = super::bar1_identity_bytes(gpu);
+        let doorbell = crate::gsp_route::bar1_doorbell(gpu);
+        for ext in extents {
+            if ext.last < ext.base {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let seg_len = (ext.last - ext.base)
+                .checked_add(1)
+                .ok_or(status::INVALID_ARGUMENT)?;
+            let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
+                ext.base, seg_len, bar1_base, id_bytes,
+            )
+            .ok_or(status::INVALID_ADDRESS)?;
+            let bar1_end = bar1_offset
+                .checked_add(seg_len)
+                .ok_or(status::INVALID_ADDRESS)?;
+            if doorbell.is_some_and(|d| bar1_end > d) {
+                // The doorbell's slot of the window is not video memory.
+                return Err(status::INVALID_ADDRESS);
+            }
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let bar1_base = 0u64;
+    // SAFETY: `extents` is a valid slice for the call duration; node mutex is held.
+    match unsafe {
+        nv_rs_rmapi_os_map_video_scatter(
+            gpu,
+            bar1_base,
+            extents.as_ptr(),
+            extents.len(),
+            descriptor,
+            &mut address,
+            &mut owner,
+        )
+    } {
+        0 => Ok((address, owner)),
+        error => Err(NvStatus(error)),
     }
 }
 
@@ -415,10 +485,6 @@ impl OsMemory for KernelOs {
         let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
         (owner != 0).then_some(owner)
     }
-    fn map_owner(&mut self, descriptor: i32) -> u64 {
-        // SAFETY: plain value; the C helper validates the descriptor via fget/fput.
-        unsafe { nv_rs_rmapi_os_dev_fd_owner(descriptor) }
-    }
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         // SAFETY: plain value; the C helper looks the pid up under RCU.
         unsafe { nv_rs_rmapi_os_ns_pid(pid) }
@@ -446,16 +512,7 @@ impl OsMemory for KernelOs {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
-        let mut address = 0u64;
-        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
-        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
-        // descriptor whose device node is not `gpu`.
-        match unsafe {
-            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
-        } {
-            0 => Ok(address),
-            error => Err(NvStatus(error)),
-        }
+        map_video_owned(gpu, offset, length, descriptor).map(|(address, _)| address)
     }
     fn map_video_with_cookie(
         &mut self,
@@ -464,14 +521,15 @@ impl OsMemory for KernelOs {
         length: u64,
         read_only: bool,
         descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
-            return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor);
+            return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor)
+                .map(|(address, cookie)| (address, cookie, 0));
         }
         let _ = read_only;
-        self.map_video(gpu, offset, length, descriptor)
-            .map(|addr| (addr, 0))
+        // A static-window map: the file keeps the record, so the caller pins the memory.
+        map_video_owned(gpu, offset, length, descriptor).map(|(address, owner)| (address, 0, owner))
     }
     /// A kernel CPU mapping of the BAR1 window for a kernel client (`nvidia-modeset`): the
     /// original's kernel `nv_map_memory` entry point ioremaps the aperture, where the user
@@ -517,54 +575,7 @@ impl OsMemory for KernelOs {
         extents: &[Extent],
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
-        let mut address = 0u64;
-        #[cfg(not(nv_rs_edu_guest))]
-        if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
-            // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
-            return Err(status::NOT_SUPPORTED);
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        let bar1_base = super::bar1_identity_base(gpu);
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let id_bytes = super::bar1_identity_bytes(gpu);
-            let doorbell = crate::gsp_route::bar1_doorbell(gpu);
-            for ext in extents {
-                if ext.last < ext.base {
-                    return Err(status::INVALID_ARGUMENT);
-                }
-                let seg_len = (ext.last - ext.base)
-                    .checked_add(1)
-                    .ok_or(status::INVALID_ARGUMENT)?;
-                let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
-                    ext.base, seg_len, bar1_base, id_bytes,
-                )
-                .ok_or(status::INVALID_ADDRESS)?;
-                let bar1_end = bar1_offset
-                    .checked_add(seg_len)
-                    .ok_or(status::INVALID_ADDRESS)?;
-                if doorbell.is_some_and(|d| bar1_end > d) {
-                    // The doorbell's slot of the window is not video memory.
-                    return Err(status::INVALID_ADDRESS);
-                }
-            }
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let bar1_base = 0u64;
-        // SAFETY: `extents` is a valid slice for the call duration; node mutex is held.
-        match unsafe {
-            nv_rs_rmapi_os_map_video_scatter(
-                gpu,
-                bar1_base,
-                extents.as_ptr(),
-                extents.len(),
-                descriptor,
-                &mut address,
-            )
-        } {
-            0 => Ok(address),
-            error => Err(NvStatus(error)),
-        }
+        map_video_scatter_owned(gpu, extents, descriptor).map(|(address, _)| address)
     }
     fn map_video_scatter_with_cookie(
         &mut self,
@@ -572,7 +583,7 @@ impl OsMemory for KernelOs {
         extents: &[Extent],
         read_only: bool,
         descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
             let mut pairs = KernelVec::new();
@@ -592,11 +603,11 @@ impl OsMemory for KernelOs {
             }
             let res = map_video_dynamic_user(gpu, pairs.as_slice(), read_only, descriptor);
             pairs.clear_and_free();
-            return res;
+            return res.map(|(address, cookie)| (address, cookie, 0));
         }
         let _ = read_only;
-        self.map_video_scatter(gpu, extents, descriptor)
-            .map(|addr| (addr, 0))
+        // A static-window map: the file keeps the record, so the caller pins the memory.
+        map_video_scatter_owned(gpu, extents, descriptor).map(|(address, owner)| (address, 0, owner))
     }
     fn kernel_unmap_video(&mut self, _gpu: u32, address: u64) {
         // SAFETY: `address` was returned by `kernel_map_video` and is unmapped once.

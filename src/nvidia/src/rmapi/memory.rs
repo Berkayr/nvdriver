@@ -2164,8 +2164,11 @@ pub trait OsMemory {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
-    /// Dynamic-BAR1-aware variant of [`Self::map_video`] returning `(address, bar1_cookie)`
-    /// (`bar1_cookie == 0` on static-identity GPUs).
+    /// Dynamic-BAR1-aware variant of [`Self::map_video`] returning `(address, bar1_cookie, owner)`
+    /// (`bar1_cookie == 0` on static-identity GPUs). `owner` is the token of the device file that
+    /// holds the mmap record, from the same lookup that made it: a user BAR1 map leaves a record
+    /// on that file which outlives `NV_ESC_RM_UNMAP_MEMORY` and the free of the object, so the
+    /// caller pins the memory for that file. 0: no per-file record (a dynamic BAR1 map).
     fn map_video_with_cookie(
         &mut self,
         gpu: u32,
@@ -2173,9 +2176,9 @@ pub trait OsMemory {
         length: u64,
         _read_only: bool,
         descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         self.map_video(gpu, offset, length, descriptor)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, 0))
     }
     /// Hardware: a CPU mapping of discontiguous (`scatter_id != 0`) video memory segments
     /// through BAR1 into a single contiguous user VMA.
@@ -2187,22 +2190,17 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::map_video_scatter`] returning `(address, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::map_video_scatter`] returning
+    /// `(address, bar1_cookie, owner)`, the `owner` as [`Self::map_video_with_cookie`].
     fn map_video_scatter_with_cookie(
         &mut self,
         gpu: u32,
         extents: &[Extent],
         _read_only: bool,
         descriptor: i32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         self.map_video_scatter(gpu, extents, descriptor)
-            .map(|addr| (addr, 0))
-    }
-    /// The owner token of the nvidia_rs file `descriptor`. A BAR1 map made through it leaves
-    /// an mmap record on that file which outlives `NV_ESC_RM_UNMAP_MEMORY` and the free of the
-    /// object: the file keeps it until it is released. 0: no per-file record.
-    fn map_owner(&mut self, _descriptor: i32) -> u64 {
-        0
+            .map(|addr| (addr, 0, 0))
     }
     /// Hardware: the end of such a mapping.
     fn map_pascal_userd(
