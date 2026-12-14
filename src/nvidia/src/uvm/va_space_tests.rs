@@ -6194,3 +6194,50 @@ fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error(
     let log_free = mock.taken();
     assert!(log_free.iter().any(|e| e == "quarantine_va_space 101 true"));
 }
+
+/// An external mapping whose TLB invalidate is unconfirmed keeps its reference to the memory:
+/// the GPU may still translate to it, so the frames must not return to the allocator. A
+/// confirmed unmap drops the reference.
+#[test]
+fn an_unconfirmed_unmap_keeps_the_external_mapping_pinned() {
+    let (mut file, mut mock) = ready();
+    let timeout = NvStatus(0x65);
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    let (base, size) = (0x2_0000_0000u64, 0x40_0000u64);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 1);
+    mock.fail = Some(("unmap_external", timeout));
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    mock.fail = None;
+    assert_eq!(
+        mock.pins.len(),
+        1,
+        "an unconfirmed invalidate dropped the pin"
+    );
+    // A confirmed unmap of a new mapping drops its reference.
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            size
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, size, one, 1), 0);
+    assert_eq!(mock.pins.len(), 2);
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    assert_eq!(mock.pins.len(), 1);
+}

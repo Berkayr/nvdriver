@@ -23919,4 +23919,29 @@ mod tests {
             eng.clear_and_free();
         }
     }
+
+    /// `map_rm_default_sysmem` routes through `map_rm_default_sysmem_with_flags`: the two
+    /// refuse the same engine states with the same status.
+    #[test]
+    fn map_rm_default_sysmem_routes_through_the_flags_helper() {
+        const PAGE: u64 = 0x1000;
+        let mut eng = LiveEngine::new();
+        assert_eq!(
+            eng.map_rm_default_sysmem_with_flags(PAGE, 1, 0, 1, true, true, false),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(
+            eng.map_rm_default_sysmem(PAGE, 1, 0, 1, true),
+            status::INVALID_STATE
+        );
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
+        assert_eq!(
+            eng.map_rm_default_sysmem_with_flags(PAGE, 1, 0, 1, false, true, false),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            eng.map_rm_default_sysmem(PAGE, 1, 0, 1, false),
+            status::NOT_SUPPORTED
+        );
+    }
 }
