@@ -4803,6 +4803,9 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
+    // Inlined so the callers keep reading `channel` field by field: an out-of-line call takes
+    // the whole copied `Channel`, which the kernel object may only move as a `memcpy` call.
+    #[inline(always)]
     fn free_channel_instance(&mut self, engine: &mut dyn Engine, index: usize, channel: &Channel) {
         // A UVM retain pins the instance block: its VRAM goes with the pin, not with the channel.
         if !self.uvm_pinned(channel.instance.address) {

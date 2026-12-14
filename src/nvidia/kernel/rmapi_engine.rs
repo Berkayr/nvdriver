@@ -19058,6 +19058,43 @@ mod tests {
             self.create_vas_with_parents(default, pde0).0
         }
 
+        /// Adds the fixture GPU to `node` as GPU 0 and opens it.
+        fn add_rm_gpu(node: &mut crate::rmapi_node::Node) {
+            use nv_rs_abi::{CardInfo, Wire};
+            use nv_rs_core::rmapi::{gpu::GpuFacts, system::Gpu};
+            let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+            card.gpu_id = Self::GPU_ID;
+            node.gpus
+                .add(Gpu {
+                    card,
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0)),
+                    opens: 0,
+                })
+                .unwrap();
+            node.gpus.open(0).unwrap();
+        }
+
+        /// Registers `client` (creator pid 0) and its `objects` `(parent, handle, class)` with the RM
+        /// server, so a stored bridge handle passes the dup-time owner recheck. Returns that owner.
+        fn bridge_client(
+            node: &mut crate::rmapi_node::Node,
+            client: u32,
+            objects: &[(u32, u32, u32)],
+        ) -> nv_rs_core::uvm::interface_dispatch::BridgeOwner {
+            use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
+            for &(parent, handle, class) in objects {
+                let mut handle = handle;
+                node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
+            }
+            nv_rs_core::uvm::interface_dispatch::BridgeOwner { pid: 0, admin: true, client_pid: 0 }
+        }
+
         fn create_vas_with_parents(&self, default: u64, pde0: u64) -> (u64, u64, u64) {
             use crate::uvm_interface_ffi::test_iface_registry;
             use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
@@ -19154,13 +19191,11 @@ mod tests {
             nv_rs_uvm_iface_unset_page_directory, nv_rs_uvm_reclaim_backings, test_iface_registry,
             test_system_root_backings, test_system_root_dma,
         };
-        use nv_rs_abi::{CardInfo, Wire};
         use nv_rs_core::rmapi::{
             channel::{self, NoEngine, PageDir},
-            gpu::{Bound, GpuFacts},
+            gpu::Bound,
             memory::{self, NoOs},
             server::{Caller, ObjectRef, Objects, Scope},
-            system::Gpu,
             vaspace::FLAG_EXTERNALLY_OWNED,
         };
 
@@ -19169,13 +19204,7 @@ mod tests {
         let rm = crate::rmapi_node::test_rmapi_node();
         let node = unsafe { &mut *rm.node };
         let gpu_id = UvmFfiFixture::GPU_ID;
-        let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
-        card.gpu_id = gpu_id;
-        node.gpus.add(Gpu {
-            card, extra: 0, excluded: false, attached: None,
-            facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0)), opens: 0,
-        }).unwrap();
-        node.gpus.open(0).unwrap();
+        UvmFfiFixture::add_rm_gpu(node);
         let client = 1;
         let dev = 2;
         let vas = 3;
@@ -19197,6 +19226,23 @@ mod tests {
             construct(dev, vas, 0x90f1, &mut params);
         }
         assert_eq!(node.classes.dup_space(client, vas, client, alias), status::OK);
+        // The class entry a real dup (`Node::dup_object`) records next to the duplicated space.
+        let mut dup_entry = node.classes.find(client, vas).unwrap();
+        dup_entry.handle = alias;
+        node.classes.insert_entry(dup_entry).unwrap();
+        let (group, share, channel, userd) = (5u32, 6u32, 7u32, 8u32);
+        let owner = UvmFfiFixture::bridge_client(
+            node,
+            client,
+            &[
+                (client, dev, 0x80),
+                (dev, vas, 0x90f1),
+                (dev, alias, 0x90f1),
+                (dev, group, channel::CLASS_GROUP),
+                (group, share, channel::CLASS_SHARE),
+                (group, channel, channel::CLASS_CHANNEL),
+            ],
+        );
         let (uvm_vas, uvm_alias) = unsafe {
             let registry = test_iface_registry();
             let mut gpu = nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor::tesla_v100_32gb([42; 16]);
@@ -19204,8 +19250,8 @@ mod tests {
             registry.add_probed_gpu(gpu).unwrap();
             let (session, _) = registry.session_create().unwrap();
             let device = registry.device_create(session, &[42; 16]).unwrap();
-            let uvm_vas = registry.dup_address_space(device, client, vas, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap().0;
-            let uvm_alias = registry.dup_address_space(device, client, alias, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap().0;
+            let uvm_vas = registry.dup_address_space(device, client, vas, owner).unwrap().0;
+            let uvm_alias = registry.dup_address_space(device, client, alias, owner).unwrap().0;
             (uvm_vas, uvm_alias)
         };
         let phys = 0x1000_0000;
@@ -19239,7 +19285,6 @@ mod tests {
         assert_eq!(test_system_root_backings(), 1);
         mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
 
-        let (group, share, channel, userd) = (5u32, 6u32, 7u32, 8u32);
         let inst = {
             let node = unsafe { &mut *rm.node };
             let eng = unsafe { &mut (*fixture.pool).engines[0] };
@@ -19285,7 +19330,7 @@ mod tests {
             construct(group, channel, channel::CLASS_CHANNEL, &mut channel_params);
             node.classes.channels.channel(client, channel).unwrap().instance.address
         };
-        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, channel, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap() };
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, channel, owner).unwrap() };
         assert_eq!(unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) }, status::OK.0);
         assert!(unsafe { (*rm.node).classes.channels.channel(client, channel).unwrap().context_bound });
         assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0x40_0004);
@@ -20500,17 +20545,49 @@ mod tests {
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_bind_channel_resources, test_iface_registry};
         use nv_rs_core::uvm::interface_dispatch::NV_ERR_NOT_SUPPORTED;
 
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            gpu::Bound,
+            memory::NoOs,
+            server::{Caller, ObjectRef, Objects, Scope},
+        };
+
         let fixture = UvmFfiFixture::new();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        let node = unsafe { &mut *rm.node };
+        UvmFfiFixture::add_rm_gpu(node);
+        let (client, dev) = (1, 2);
+        {
+            let mut bound = Bound {
+                classes: &mut node.classes, gpus: &mut node.gpus,
+                os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
+            };
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
+            let object = ObjectRef { client, handle: dev, parent: client, class: 0x80, internal_class: 0x80 };
+            assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(0x80).unwrap(), &mut [0; 0x38], &scope), status::OK);
+        }
+        let owner = UvmFfiFixture::bridge_client(node, client, &[(client, dev, 0x80)]);
         let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
         let channel = unsafe {
             let reg = test_iface_registry();
             reg.set_page_directory(vas, 0x1000_0000, 4, false, 0).unwrap();
-            reg.retain_channel(vas, 1, 2, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap()
+            reg.retain_channel(vas, client, dev, owner).unwrap()
         };
 
         assert_eq!(
             unsafe { nv_rs_uvm_iface_bind_channel_resources(channel, &1, &0x4000, 1) },
             NV_ERR_NOT_SUPPORTED.0
+        );
+        // A handle stored by a caller the server does not let share the object is refused first.
+        let stranger = unsafe {
+            test_iface_registry()
+                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default())
+                .unwrap()
+        };
+        assert_eq!(
+            unsafe { nv_rs_uvm_iface_bind_channel_resources(stranger, &1, &0x4000, 1) },
+            status::INSUFFICIENT_PERMISSIONS.0
         );
     }
 
@@ -20521,13 +20598,11 @@ mod tests {
             nv_rs_uvm_iface_bind_channel_resources, nv_rs_uvm_iface_release_channel,
             test_iface_registry,
         };
-        use nv_rs_abi::{CardInfo, Wire};
         use nv_rs_core::rmapi::{
             channel,
-            gpu::{Bound, GpuFacts},
+            gpu::Bound,
             memory::{self, NoOs},
             server::{Caller, ObjectRef, Objects, Scope},
-            system::Gpu,
         };
 
         let mock = MockPraminGuard::install();
@@ -20535,19 +20610,7 @@ mod tests {
         let rm = crate::rmapi_node::test_rmapi_node();
         let node = unsafe { &mut *rm.node };
         let gpu_id = UvmFfiFixture::GPU_ID;
-        let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
-        card.gpu_id = gpu_id;
-        node.gpus
-            .add(Gpu {
-                card,
-                extra: 0,
-                excluded: false,
-                attached: None,
-                facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0)),
-                opens: 0,
-            })
-            .unwrap();
-        node.gpus.open(0).unwrap();
+        UvmFfiFixture::add_rm_gpu(node);
 
         let (client, dev, vas, group, share, ch, userd) = (1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32);
         let (pde3, pde0, bundle_phys, pagepool_phys, inst) = unsafe {
@@ -20649,8 +20712,19 @@ mod tests {
                 .address;
             (pde3, pde0, bundle_phys, pagepool_phys, inst)
         };
+        let owner = UvmFfiFixture::bridge_client(
+            node,
+            client,
+            &[
+                (client, dev, 0x80),
+                (dev, vas, 0x90f1),
+                (dev, group, channel::CLASS_GROUP),
+                (group, share, channel::CLASS_SHARE),
+                (group, ch, channel::CLASS_CHANNEL),
+            ],
+        );
         let uvm_vas = fixture.create_vas(pde3, pde0);
-        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap() };
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch, owner).unwrap() };
 
         let floor = unsafe {
             let eng = &mut (*fixture.pool).engines[0];

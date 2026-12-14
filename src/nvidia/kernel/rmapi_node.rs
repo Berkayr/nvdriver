@@ -3463,6 +3463,12 @@ mod test_locks {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_lock() {}
 
+    /// The host has no contention: a try always takes the node mutex.
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
+        1
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_unlock() {
         if let Some(hook) = AFTER_UNLOCK.take() {
