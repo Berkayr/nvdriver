@@ -195,7 +195,14 @@ bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static bool uvm_pma_window = false;
 module_param(uvm_pma_window, bool, 0444);
 MODULE_PARM_DESC(uvm_pma_window, "GV100/legacy: carve a PMA window for nvidia_rs_uvm_bridge out of the RM user heap (default 0: full heap, the bridge gets no PMA frames)");
-bool nv_rs_uvm_pma_window_enabled(void) { return uvm_pma_window; }
+bool nv_rs_uvm_pma_window_enabled(void)
+{
+    if (!uvm_pma_window) {
+        pr_info_once("nvidia_rs: UVM bridge PMA window is disabled by default (fail-closed); "
+                     "pass nvidia_rs.uvm_pma_window=1 to carve PMA frames for nvidia_rs_uvm_bridge\n");
+    }
+    return uvm_pma_window;
+}
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)

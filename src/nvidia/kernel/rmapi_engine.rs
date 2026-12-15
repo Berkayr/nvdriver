@@ -96,6 +96,8 @@ unsafe extern "C" {
         warp_esr: u32,
         reservation_epoch: u64,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id: u32, inst_ptr: u64);
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_request_hshub_update(
@@ -1404,6 +1406,9 @@ pub struct LiveEngine {
     pub bar2_hidden_next: u64,
     pub method_buf_bytes: u32,
     pub method_bufs: KernelVec<Bar2MethodBuf>,
+    /// Raw VRAM method buffers allocated when `bar2_plan` is absent, tracked by `group_id`
+    /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
+    pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
@@ -1672,6 +1677,7 @@ impl LiveEngine {
             bar2_hidden_next: 0,
             method_buf_bytes: DEFAULT_GV100_METHOD_BUF_BYTES,
             method_bufs: KernelVec::new(),
+            raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -1841,6 +1847,7 @@ impl LiveEngine {
         }
         if clear_method_bufs {
             self.method_bufs.clear_and_free();
+        self.raw_method_bufs.clear_and_free();
         }
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
@@ -5923,6 +5930,7 @@ impl LiveEngine {
             DEFAULT_GV100_METHOD_BUF_BYTES
         };
         self.method_bufs.clear_and_free();
+        self.raw_method_bufs.clear_and_free();
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
             hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
@@ -8758,6 +8766,7 @@ impl LiveEngine {
         self.bar2_hidden_next = 0;
         self.method_buf_bytes = 0x1000;
         self.method_bufs.clear_and_free();
+        self.raw_method_bufs.clear_and_free();
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -9224,10 +9233,17 @@ impl LiveEngine {
         //    FECS/GPCCS bootstrap (`_nv033633rm`) on the live runtime bring-up thread.
         //    Fall back to FECS ctxsw pulse ONLY when the runtime does not still own GR0
         //    (i.e. not `-EBUSY` / `-EINPROGRESS`).
-        let fecs_ctx = self.rd32(0x40_9b00);
-        if !gr_reset_in_flight
+        //    Skip FECS reads entirely while `gr_reset_in_flight` is true, and use a checked
+        //    read so a transport error is never misread as an empty context.
+        let maybe_fecs_ctx = if !gr_reset_in_flight
             && allow_gr0_reset
             && pre_clear != PgraphClearStatus::CaptureRefused
+        {
+            self.pci_read32_checked(0x40_9b00).ok()
+        } else {
+            None
+        };
+        if let Some(fecs_ctx) = maybe_fecs_ctx
             && nv_rs_core::gpu::gr_golden::rc_may_reset_gr(fecs_ctx, is_faulting_context)
             && (self.rd32(0x40_0700) != 0
                 || (fecs_ctx & 0x8000_0000) != 0
@@ -10206,6 +10222,11 @@ impl Engine for LiveEngine {
             self.release_block(b0);
             return Err(status::NO_MEMORY);
         };
+        if self.raw_method_bufs.push((group, [b0, b1])).is_none() {
+            self.release_block(b1);
+            self.release_block(b0);
+            return Err(status::NO_MEMORY);
+        }
         self.pramin_zero(b0, 0x1000);
         self.pramin_zero(b1, 0x1000);
         Ok([b0, b1])
@@ -10218,16 +10239,28 @@ impl Engine for LiveEngine {
             }
         }
         self.unmap_bar2_method_buffers(Some(group));
+        let mut i = 0;
+        while i < self.raw_method_bufs.len() {
+            if self.raw_method_bufs.as_slice()[i].0 == group {
+                let (_, bufs) = self.raw_method_bufs.as_slice()[i];
+                let last = self.raw_method_bufs.len() - 1;
+                if i != last {
+                    let tail = self.raw_method_bufs.as_slice()[last];
+                    self.raw_method_bufs.as_mut_slice()[i] = tail;
+                }
+                let _ = self.raw_method_bufs.pop();
+                for b in bufs {
+                    self.release_block(b);
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
-    fn method_buffers_reuse(&mut self, _gpu: u32, buffers: [u64; RUNQUEUES]) {
-        // With a BAR2 plan the buffers are BAR2 slots, not VRAM blocks of `alloc_block`.
-        if self.bar2_plan.is_some() {
-            return;
-        }
-        for b in buffers {
-            self.release_block(b);
-        }
+    fn method_buffers_reuse(&mut self, _gpu: u32, _buffers: [u64; RUNQUEUES]) {
+        // `method_buffers_free` owns recycling both BAR2 slots and raw VRAM blocks so
+        // deferred teardown and constructor rollback recycle identically to immediate free.
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
@@ -10241,8 +10274,17 @@ impl Engine for LiveEngine {
     }
 
     /// Called after `unbind` (the core defers it while removal from a runlist is pending).
-    fn instance_free(&mut self, _gpu: u32, _channel: u32, instance: Instance) {
+    fn instance_free(&mut self, gpu: u32, _channel: u32, instance: Instance) {
         if instance.aperture == Aperture::Video {
+            // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
+            // instance address before returning the block to the free pool so a late
+            // worker can never attribute an old fault to a recycled channel.
+            #[cfg(not(nv_rs_edu_guest))]
+            unsafe {
+                nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu, instance.address);
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = gpu;
             self.release_block(instance.address);
         }
     }
@@ -12821,6 +12863,9 @@ impl Engine for LiveEnginePool {
         if let Some(e) = self.by_gpu_mut(gpu) {
             e.instance_free(gpu, channel, instance);
         }
+    }
+
+    fn channel_retired(&mut self, _gpu: u32) {
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
         crate::uvm_interface_ffi::notify_backing_retirement();
     }
@@ -13603,6 +13648,9 @@ mod tests {
         _reservation_epoch: u64,
     ) {
     }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, _inst_ptr: u64) {}
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
@@ -20038,7 +20086,12 @@ mod tests {
                 let mut handle = handle;
                 node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
             }
-            nv_rs_core::uvm::interface_dispatch::BridgeOwner { pid: 0, admin: true, client_pid: 0 }
+            nv_rs_core::uvm::interface_dispatch::BridgeOwner {
+                pid: 0,
+                admin: true,
+                client_pid: 0,
+                object_id: 0,
+            }
         }
 
         fn create_vas_with_parents(&self, default: u64, pde0: u64) -> (u64, u64, u64) {

@@ -2186,13 +2186,18 @@ pub(crate) unsafe fn uvm_pin_channel(
     }
 }
 
-/// Drops the pin of UVM retain `retained`.
+/// Drops the pin of UVM retain `retained` and returns any deferred channel instance
+/// block to the engine pool once its final retain ends.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_unpin_channel(retained: u64) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).classes.channels.uvm_unpin(retained);
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            (&mut *ptr)
+                .classes
+                .channels
+                .uvm_unpin_with_engine(engines, retained);
         }
     }
 }

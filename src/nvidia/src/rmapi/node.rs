@@ -606,6 +606,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             pid: caller.pid,
             admin: caller.admin,
             client_pid: self.server.client_pid(client).unwrap_or(0),
+            object_id: self
+                .server
+                .resource_instance_id(client, handle)
+                .unwrap_or(0),
         })
     }
 
@@ -621,6 +625,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         gpu_id: u32,
     ) -> NvStatus {
         if self.server.client_pid(client) != Some(owner.client_pid) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        if owner.object_id != 0
+            && self.server.resource_instance_id(client, handle) != Some(owner.object_id)
+        {
             return status::OBJECT_NOT_FOUND;
         }
         let caller = Caller {
@@ -645,6 +654,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         gpu_id: u32,
     ) -> NvStatus {
         if self.server.client_pid(client) != Some(owner.client_pid) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        if owner.object_id != 0
+            && self.server.resource_instance_id(client, handle) != Some(owner.object_id)
+        {
             return status::OBJECT_NOT_FOUND;
         }
         self.uvm_bridge_on_gpu(client, handle, gpu_id)
@@ -2031,10 +2045,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // Without GSP-RM, every client uses the GPU's shared default directory.
+        // Without GSP-RM, scope cross-client overlap checks to the target hardware page
+        // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
+        // isolates independent externally-owned UVM page directories.
         let shared_gpu = match self.gpus.facts_mut(gpu) {
             Some(f) if f.uses_gsp_rm() => None,
-            _ => Some(gpu),
+            _ => Some((gpu, space_pdb)),
         };
         let map_len_for_va = map_len_aligned.max(0x1000);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {

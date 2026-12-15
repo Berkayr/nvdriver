@@ -11081,6 +11081,15 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     mutex_unlock(&nv_rs_rmapi_lock);
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
+static bool nv_rs_pgraph_rc_inflight_is_stale(void);
+#else
+static inline bool nv_rs_pgraph_rc_inflight_is_stale(void)
+{
+    return false;
+}
+#endif
+
 static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
                                           u64 fault_info, u32 xid_code, u32 warp_esr,
                                           bool *retry_out)
@@ -11101,8 +11110,12 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
              (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu);
     mutex_lock(&nv_rs_rmapi_lock);
     if (deferred) {
-        notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, xid_code,
-                                                       &chid, &tsg_id, diag, &stale, &retry);
+        if (nv_rs_pgraph_rc_inflight_is_stale()) {
+            stale = true;
+        } else {
+            notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, xid_code,
+                                                           &chid, &tsg_id, diag, &stale, &retry);
+        }
     } else {
         notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, &chid, &tsg_id, diag);
     }
@@ -11175,7 +11188,20 @@ static u64 nv_rs_pgraph_rc_next_epoch;
 static u32 nv_rs_pgraph_rc_gpu_cursor;
 static bool nv_rs_pgraph_rc_inflight;
 static u32 nv_rs_pgraph_rc_inflight_gpu_id;
+static u64 nv_rs_pgraph_rc_inflight_inst_ptr;
+static bool nv_rs_pgraph_rc_inflight_stale;
 static bool nv_rs_pgraph_rc_stopping;
+
+static bool nv_rs_pgraph_rc_inflight_is_stale(void)
+{
+    unsigned long flags;
+    bool stale;
+
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    stale = nv_rs_pgraph_rc_inflight_stale;
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+    return stale;
+}
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
@@ -11226,6 +11252,8 @@ static void nv_rs_pgraph_rc_reset_all_locked(void)
     nv_rs_pgraph_rc_gpu_cursor = 0;
     nv_rs_pgraph_rc_inflight = false;
     nv_rs_pgraph_rc_inflight_gpu_id = 0;
+    nv_rs_pgraph_rc_inflight_inst_ptr = 0;
+    nv_rs_pgraph_rc_inflight_stale = false;
 }
 
 static struct nv_rs_pgraph_rc_gpu_queue *nv_rs_pgraph_rc_find_or_alloc_gpu_locked(u32 gpu_id)
@@ -11444,9 +11472,13 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     if (have_req) {
                         nv_rs_pgraph_rc_inflight = true;
                         nv_rs_pgraph_rc_inflight_gpu_id = req.gpu_id;
+                        nv_rs_pgraph_rc_inflight_inst_ptr = req.inst_ptr;
+                        nv_rs_pgraph_rc_inflight_stale = false;
                     } else if (poll_gpu_id != 0) {
                         nv_rs_pgraph_rc_inflight = true;
                         nv_rs_pgraph_rc_inflight_gpu_id = poll_gpu_id;
+                        nv_rs_pgraph_rc_inflight_inst_ptr = 0;
+                        nv_rs_pgraph_rc_inflight_stale = false;
                     }
                     if (nv_rs_pgraph_rc_gpu_idle_locked(q))
                         q->gpu_id = 0;
@@ -11512,6 +11544,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
         nv_rs_pgraph_rc_inflight = false;
         nv_rs_pgraph_rc_inflight_gpu_id = 0;
+        nv_rs_pgraph_rc_inflight_inst_ptr = 0;
+        nv_rs_pgraph_rc_inflight_stale = false;
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
         wake_up_all(&nv_rs_pgraph_rc_wq);
     }
@@ -11538,6 +11572,35 @@ static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool wait_inflight)
 void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id)
 {
     nv_rs_pgraph_rc_drain_gpu(gpu_id, false);
+}
+
+void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr)
+{
+    unsigned long flags;
+    u32 i;
+
+    if (!gpu_id || !inst_ptr)
+        return;
+
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
+        u32 j;
+        if (q->gpu_id != gpu_id)
+            continue;
+        for (j = 0; j < q->count; j++) {
+            u32 idx = (q->head + j) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
+            if (q->ring[idx].inst_ptr == inst_ptr)
+                q->ring[idx].inst_ptr = 0;
+        }
+        break;
+    }
+    if (nv_rs_pgraph_rc_inflight &&
+        nv_rs_pgraph_rc_inflight_gpu_id == gpu_id &&
+        nv_rs_pgraph_rc_inflight_inst_ptr == inst_ptr) {
+        nv_rs_pgraph_rc_inflight_stale = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
 
 void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,

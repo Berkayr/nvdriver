@@ -848,13 +848,13 @@ fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
         .copied()
 }
 
-fn add(m: Mirror) -> bool {
+fn has_mirror_capacity_for_owner(owner: u64) -> bool {
     let t = table();
-    if m.owner != 0 && m.owner != nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER {
+    if owner != 0 && owner != nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER {
         let mut owned = 0usize;
         let hi = mirror_hi();
         for e in &t[..hi] {
-            if e.used && e.owner == m.owner {
+            if e.used && e.owner == owner {
                 owned += 1;
                 if owned >= MAX_MIRRORS_PER_OWNER {
                     return false;
@@ -862,6 +862,14 @@ fn add(m: Mirror) -> bool {
             }
         }
     }
+    t.iter().any(|e| !e.used)
+}
+
+fn add(m: Mirror) -> bool {
+    if !has_mirror_capacity_for_owner(m.owner) {
+        return false;
+    }
+    let t = table();
     let Some(idx) = t.iter().position(|e| !e.used) else {
         return false;
     };
@@ -1039,6 +1047,11 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         // device allocation from that mirror alone would submit it under the old firmware identity.
         // Only the owner that the mirror records may continue it.
         return root.owner == owner;
+    }
+    // Check both per-owner quota and global mirror capacity before allocating the
+    // firmware root so a rejected mirror can never orphan an untracked root on GSP-RM.
+    if !has_mirror_capacity_for_owner(owner) {
+        return false;
     }
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
     let p = scratch(120);

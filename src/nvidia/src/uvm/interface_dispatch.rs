@@ -632,6 +632,9 @@ pub struct BridgeOwner {
     pub pid: u32,
     pub admin: bool,
     pub client_pid: u32,
+    /// Monotonic RM resource `instance_id` captured at dup time so handle reuse
+    /// (even by the same creator process) cannot match a replacement object.
+    pub object_id: u64,
 }
 
 /// The stored handles when `check` (run with the dup-time owner) gives OK, else its status.
@@ -959,6 +962,10 @@ impl<T: Copy + Default + PartialEq, const N: usize> PendingUnpins<T, N> {
         *entry = pin;
         self.len += 1;
         true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     pub fn drain(&mut self, mut unpin: impl FnMut(T)) {
@@ -4244,6 +4251,7 @@ mod tests {
             pid: 41,
             admin: false,
             client_pid: 27,
+            object_id: 0,
         };
         let (client, object, pin) = (0x123, 0x234, 0x345);
         assert_eq!(
@@ -5826,6 +5834,7 @@ mod tests {
             pid: 77,
             admin: false,
             client_pid: 77,
+            object_id: 0,
         };
         let refused = crate::uvm::status::OTHER_DEVICE_FOUND;
         let (client, vas_h, mem_h, ch_h) = (0xc1d0_0001, 0xbeef_0001, 0xfeed_0001, 0xaaaa_0001);

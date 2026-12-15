@@ -6060,7 +6060,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         space_id: u64,
         size: u64,
         mapped_size: u64,
-        shared_gpu: Option<u32>,
+        shared_gpu: Option<(u32, u64)>,
     ) -> Option<(u64, usize)> {
         #[cfg(test)]
         {

@@ -318,6 +318,10 @@ pub trait Engine {
     /// Returns the instance block to its heap. Called after `unbind`.
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance);
 
+    /// Called once a channel has finished retirement and cleared its page-directory root
+    /// references, even when its instance block remains pinned by UVM.
+    fn channel_retired(&mut self, _gpu: u32) {}
+
     /// Maps the instance block for one phase of the channel construction
     /// (`_nv043739rm`, a BAR2 CPU mapping) and [`Engine::instance_end`] unmaps it:
     /// the page-directory words (`_nv019335rm`; preceded by a read of BAR0 0x15f8), the
@@ -1466,16 +1470,25 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     system_roots: Slab<DynVec<u64, A>, 0, A>,
     /// Instance blocks that nvidia-uvm holds through `nvUvmInterfaceRetainChannel`.
     uvm_pins: Slab<UvmPin, 0, A>,
+    /// Retired channel instance blocks waiting for their last UVM retain to drop.
+    deferred_instances: Slab<DeferredInstance, 0, A>,
 }
 
 /// One UVM retain of a channel: stock pins the instance memdesc for the whole retain
 /// (`uvm_channel_retainer.c:75-83`), because nvidia-uvm routes faults by instance address.
-/// Matched by address only: a channel of another GPU at the same address that is freed
-/// while the pin lasts leaks its block, as on master (at most one block per pin).
+/// Scoped to `(gpu, address)` so another GPU with the same numeric offset is unaffected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmPin {
     pub retained: u64,
+    pub gpu: u32,
     pub address: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredInstance {
+    gpu: u32,
+    id: u32,
+    instance: Instance,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1589,19 +1602,22 @@ impl<A: RmAlloc> Table<A> {
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
             uvm_pins: Slab::new(),
+            deferred_instances: Slab::new(),
             system_roots: Slab::new(),
         }
     }
 
     /// Pins the instance block of channel `(client, handle)` for UVM retain `retained`.
-    /// An unknown channel needs no pin (UVM then gets instance 0). The block of a channel
-    /// freed while pinned leaks, as on master: it never goes back to the reuse pool.
+    /// An unknown channel needs no pin (UVM then gets instance 0). If the channel retires
+    /// while pinned, its block is recorded in `deferred_instances` and returned when the
+    /// last retain ends.
     pub fn uvm_pin(&mut self, retained: u64, client: u32, handle: u32) -> NvStatus {
         let Some(ch) = self.channel(client, handle) else {
             return status::OK;
         };
         let pin = UvmPin {
             retained,
+            gpu: ch.gpu,
             address: ch.instance.address,
         };
         match self.uvm_pins.insert(pin) {
@@ -1610,17 +1626,47 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Drops the pin of UVM retain `retained`.
-    pub fn uvm_unpin(&mut self, retained: u64) {
+    /// Drops the pin of UVM retain `retained` and returns any retired instance block
+    /// whose final pin just ended so the caller can return it to the engine pool.
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+        let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
-            if slot.is_some_and(|p| p.retained == retained) {
+            if let Some(p) = *slot
+                && p.retained == retained
+            {
                 *slot = None;
+                removed = Some((p.gpu, p.address));
             }
+        }
+        let (gpu, address) = removed?;
+        if self.uvm_pinned(gpu, address) {
+            return None;
+        }
+        for slot in self.deferred_instances.iter_mut() {
+            if let Some(d) = *slot
+                && d.gpu == gpu
+                && d.instance.address == address
+            {
+                *slot = None;
+                return Some((d.gpu, d.id, d.instance));
+            }
+        }
+        None
+    }
+
+    /// Drops the pin of UVM retain `retained` and recycles any retired instance block
+    /// through `engine` once the last pin on `(gpu, address)` ends.
+    pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
+        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
+            engine.instance_free(gpu, ch_id, inst);
         }
     }
 
-    fn uvm_pinned(&self, address: u64) -> bool {
-        self.uvm_pins.iter().flatten().any(|p| p.address == address)
+    fn uvm_pinned(&self, gpu: u32, address: u64) -> bool {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .any(|p| p.gpu == gpu && p.address == address)
     }
 
     pub fn group(&self, client: u32, handle: u32) -> Option<Group> {
@@ -1821,6 +1867,7 @@ impl<A: RmAlloc> Table<A> {
             (request.internal)(request.handle, CLASS_GRAPHICS_CONTEXT),
         ) else {
             engine.method_buffers_free(request.gpu, id);
+            engine.method_buffers_reuse(request.gpu, method_buffers);
             return status::INSUFFICIENT_RESOURCES;
         };
         let unique_id = self.next_unique();
@@ -4958,14 +5005,23 @@ impl<A: RmAlloc> Table<A> {
     // the whole copied `Channel`, which the kernel object may only move as a `memcpy` call.
     #[inline(always)]
     fn free_channel_instance(&mut self, engine: &mut dyn Engine, index: usize, channel: &Channel) {
-        // A UVM retain pins the instance block: its VRAM goes with the pin, not with the channel.
-        if !self.uvm_pinned(channel.instance.address) {
-            engine.instance_free(channel.gpu, channel.id, channel.instance);
-        }
         if let Some(slot) = channel.system_roots {
             self.system_roots.clear_slot(slot);
         }
         self.channels.clear_slot(index);
+        // A UVM retain pins the instance block: defer `instance_free` until the last
+        // retain on `(gpu, address)` drops, but always notify the UVM reclaimer that
+        // this channel no longer references its system page-directory root.
+        if self.uvm_pinned(channel.gpu, channel.instance.address) {
+            let _ = self.deferred_instances.insert(DeferredInstance {
+                gpu: channel.gpu,
+                id: channel.id,
+                instance: channel.instance,
+            });
+        } else {
+            engine.instance_free(channel.gpu, channel.id, channel.instance);
+        }
+        engine.channel_retired(channel.gpu);
     }
 
     /// `kchannelDestruct_IMPL` `_nv039971rm` once the engine objects and the physical

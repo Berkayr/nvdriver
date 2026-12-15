@@ -13074,7 +13074,8 @@ fn uvm_bridge_recheck_refuses_a_reused_client_handle() {
         BridgeOwner {
             pid: 77,
             admin: false,
-            client_pid: 77
+            client_pid: 77,
+            object_id: node.server.resource_instance_id(client, device).unwrap(),
         }
     );
     assert!(node
@@ -13184,10 +13185,12 @@ fn uvm_bridge_teardown_check_survives_a_revoked_share() {
     );
     assert_eq!(res, 0);
     // pid 99 duped A's object through a share that A then revoked.
+    let orig_id = node.server.resource_instance_id(client, device).unwrap();
     let revoked = BridgeOwner {
         pid: 99,
         admin: false,
         client_pid: 77,
+        object_id: orig_id,
     };
     assert_ne!(
         node.uvm_bridge_recheck(revoked, client, device, gpu),
@@ -13213,6 +13216,47 @@ fn uvm_bridge_teardown_check_survives_a_revoked_share() {
     assert_ne!(
         node.uvm_bridge_same_object(other_creator, client, device, gpu),
         status::OK
+    );
+    // Same-creator handle reuse: freeing the bound object and recreating a new object
+    // with the same (client, handle) must NOT pass `uvm_bridge_same_object`.
+    let mut free_req = [0u8; 16];
+    free_req[0..4].copy_from_slice(&client.to_le_bytes());
+    free_req[4..8].copy_from_slice(&client.to_le_bytes());
+    free_req[8..12].copy_from_slice(&device.to_le_bytes());
+    let (fres, fout) = escape_call(
+        &mut node,
+        &Call {
+            caller: user_a,
+            escape: escape::RM_FREE,
+            control_node: true,
+        },
+        &free_req,
+        &mut Vec::new(),
+    );
+    assert_eq!((fres, word(&fout, 12)), (0, 0));
+    let mut reuse_dev = device_block(client);
+    let mut reuse_req = [0u8; 0x30];
+    reuse_req[0..4].copy_from_slice(&client.to_le_bytes());
+    reuse_req[4..8].copy_from_slice(&client.to_le_bytes());
+    reuse_req[8..12].copy_from_slice(&device.to_le_bytes());
+    reuse_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    reuse_req[16..24].copy_from_slice(&(reuse_dev.as_mut_ptr() as u64).to_le_bytes());
+    reuse_req[24..28].copy_from_slice(&(reuse_dev.len() as u32).to_le_bytes());
+    let (ares, aout) = escape_call(
+        &mut node,
+        &Call {
+            caller: user_a,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        },
+        &reuse_req,
+        &mut Vec::new(),
+    );
+    assert_eq!((ares, word(&aout, 40)), (0, 0));
+    assert_eq!(
+        node.uvm_bridge_same_object(revoked, client, device, gpu),
+        status::OBJECT_NOT_FOUND,
+        "teardown must reject a same-creator replacement object reusing the handle"
     );
 }
 

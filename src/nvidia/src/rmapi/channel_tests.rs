@@ -6551,9 +6551,13 @@ fn uvm_retained_channel_keeps_its_instance_block_on_free() {
     );
     assert_eq!(world.free(CH0), 0);
     assert_eq!(f17_instance_frees(&world), 0);
-    // Release after free: the block stays out of the pool (it leaks, as on master).
-    world.node.classes.channels.uvm_unpin(7);
-    assert_eq!(f17_instance_frees(&world), 0);
+    // Release after free: the deferred instance block is now recycled back to the pool.
+    world
+        .node
+        .classes
+        .channels
+        .uvm_unpin_with_engine(&mut world.engine, 7);
+    assert_eq!(f17_instance_frees(&world), 1);
 }
 
 #[test]

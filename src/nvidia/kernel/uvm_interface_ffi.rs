@@ -554,6 +554,9 @@ unsafe fn unpin_or_defer(pin: u32) {
             |pin| {
                 let queued = (&mut *ptr::addr_of_mut!(PENDING_UNPINS)).push(pin);
                 debug_assert!(queued, "each duped-handle slot is released once per drain");
+                if queued {
+                    schedule_retirement_retry(true);
+                }
                 queued
             },
             |pin| {
@@ -581,6 +584,9 @@ unsafe fn unpin_channel_or_defer(retained: u64) {
             |retained| {
                 let queued = (&mut *ptr::addr_of_mut!(PENDING_CHANNEL_UNPINS)).push(retained);
                 debug_assert!(queued, "each retained-channel slot is released once per drain");
+                if queued {
+                    schedule_retirement_retry(true);
+                }
                 queued
             },
             |retained| {
@@ -843,11 +849,17 @@ fn schedule_retirement_retry(pending: bool) {
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
+    let mut retry_unpins = false;
     unsafe {
         let _guard = LockGuard::acquire();
+        let has_pending_unpins = !(&*ptr::addr_of!(PENDING_UNPINS)).is_empty()
+            || !(&*ptr::addr_of!(PENDING_CHANNEL_UNPINS)).is_empty();
+        if has_pending_unpins && NodeTryGuard::try_once().is_none() {
+            retry_unpins = true;
+        }
         reclaim_backings(iface_mut(), true);
     }
-    schedule_retirement_retry(crate::gsp_bringup::retry_access_bits_buf_frees());
+    schedule_retirement_retry(retry_unpins || crate::gsp_bringup::retry_access_bits_buf_frees());
     finish_retiring_parents();
 }
 
@@ -1671,6 +1683,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         }
         let roots = iface.vas_hw_roots(va_space);
         let mut root_address = phys_address;
+        #[cfg(not(nv_rs_edu_guest))]
         let mut failed = None;
         // The user handles come from the registry; the RM object is checked under the node mutex.
         let mut user_vas = None;
@@ -1725,9 +1738,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                 }
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
         if let Some(st) = failed {
             // Outside the node try guard: the reclaim takes the node mutex itself.
-            #[cfg(not(nv_rs_edu_guest))]
             reclaim_backings(iface, false);
             return st.0;
         }
@@ -1735,24 +1748,38 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             && let Some((gpu_id, default, old)) = roots
         {
             if gpu_id != 0 && default.phys != 0 {
-                let mut new = UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture };
-                #[cfg(not(nv_rs_edu_guest))]
-                if !vidmem_aperture {
-                    if num_entries > 512 {
-                        return NvStatus::INVALID_ARGUMENT.0;
-                    }
-                    new = match PageDirectoryBacking::pin(va_space, 0, gpu_id, new) {
-                        Ok(root) => root,
-                        Err(st) => return st.0,
+                let st = {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let Some(_node) = NodeTryGuard::acquire() else {
+                        return nv_rs_core::uvm::status::BUSY_RETRY.0;
                     };
-                    root_address = new.phys;
-                }
-                let recovery_pde3 = iface.vas_hw_recovery_pde3(va_space);
-                let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
-                let st = crate::rmapi_node::uvm_hw_set_page_directory(
-                    gpu_id, iface.vas_hw_lifetime(va_space), va_space, old, new, default, recovery_pde3, insts,
-                );
+                    let mut new =
+                        UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture };
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if !vidmem_aperture {
+                        if num_entries > 512 {
+                            return NvStatus::INVALID_ARGUMENT.0;
+                        }
+                        new = match PageDirectoryBacking::pin(va_space, 0, gpu_id, new) {
+                            Ok(root) => root,
+                            Err(st) => return st.0,
+                        };
+                        root_address = new.phys;
+                    }
+                    let recovery_pde3 = iface.vas_hw_recovery_pde3(va_space);
+                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                    let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
+                    crate::rmapi_node::uvm_hw_set_page_directory(
+                        gpu_id,
+                        iface.vas_hw_lifetime(va_space),
+                        va_space,
+                        old,
+                        new,
+                        default,
+                        recovery_pde3,
+                        insts,
+                    )
+                };
                 if st != NvStatus::OK {
                     #[cfg(not(nv_rs_edu_guest))]
                     reclaim_backings(iface, false);
@@ -1777,6 +1804,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> u32 {
     unsafe {
+        let rm_err = core::cell::Cell::new(None);
         run_teardown(
             &mut TeardownLockSet,
             || {
@@ -1796,21 +1824,27 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                     #[cfg(not(nv_rs_edu_guest))]
                     let rm_space_id = crate::rmapi_node::uvm_rm_space_id(client, handle);
                     #[cfg(not(nv_rs_edu_guest))]
-                    if PageDirectoryBacking::retry_gsp_recovery(rm_space_id).is_err() {
+                    if let Err(st) = PageDirectoryBacking::retry_gsp_recovery(rm_space_id) {
+                        rm_err.set(Some(st));
                         return;
                     }
                     let st = crate::rmapi_node::set_vaspace_page_directory_full(
                         client, handle, None, 0, false,
                     );
+                    if st != NvStatus::OK {
+                        rm_err.set(Some(st));
+                        return;
+                    }
                     #[cfg(not(nv_rs_edu_guest))]
-                    if st == NvStatus::OK && rm_space_id != 0 {
+                    if rm_space_id != 0 {
                         PageDirectoryBacking::finish_gsp_recovery(rm_space_id);
                     }
-                    #[cfg(nv_rs_edu_guest)]
-                    let _ = st;
                 }
             },
             || {
+                if let Some(st) = rm_err.get() {
+                    return st.0;
+                }
                 let iface = iface_mut();
                 let mut user = false;
                 let _ = iface.vas_user_handles_checked(va_space, |_, _, _| {

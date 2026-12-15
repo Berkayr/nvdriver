@@ -1696,21 +1696,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             }
-            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
-            if result != status::OK {
-                if backend.external_map_rollback_pending(token) {
-                    self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
-                }
-                break;
-            }
             let pin = match backend.pin_external(memory.client, memory.object)? {
                 Ok(pin) => pin,
                 Err(failed) => {
-                    backend.unmap_external(token, base, length)?;
                     result = failed;
                     break;
                 }
             };
+            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+            if result != status::OK {
+                if backend.external_map_rollback_pending(token) {
+                    // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
+                    // space and retain the pin so backing cannot be freed while cached GPU
+                    // translations may survive.
+                    self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
+                } else {
+                    backend.unpin_external(pin)?;
+                }
+                break;
+            }
             // `[base, end]` of this GPU is free now, so this keeps the order.
             let index = self.map_lower(gpu.id, base);
             self.insert_map(

@@ -2721,7 +2721,7 @@ pub struct DmaMapping {
     pub reserves_va: bool,
     /// The GPU whose one RM default page directory holds the PTEs (a GPU without GSP-RM maps every client
     /// there); `None` when each client has its own directory or no PTEs were written.
-    pub shared_gpu: Option<u32>,
+    pub shared_gpu: Option<(u32, u64)>,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -3842,7 +3842,7 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
-        shared_gpu: Option<u32>,
+        shared_gpu: Option<(u32, u64)>,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
         self.alloc_dma_va_in_space_with_extra(
@@ -3872,7 +3872,7 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
-        shared_gpu: Option<u32>,
+        shared_gpu: Option<(u32, u64)>,
         hw_space: Option<(u32, u64, u64)>,
         mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
@@ -3886,8 +3886,8 @@ impl<A: RmAlloc> Table<A> {
         };
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
         self.scratch.clear();
-        // In a directory that every client of the GPU shares, skip what any client holds there.
-        let on_shared = |gpu: u32| shared_gpu == Some(gpu);
+        // In the shared default directory, skip what any client holds there.
+        let on_shared = |gpu: u32| shared_gpu == Some((gpu, 0));
         for object in self.objects.iter().flatten() {
             let ext = match object.backing {
                 Backing::Virtual {
@@ -4005,7 +4005,7 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         reserves_va: bool,
-        shared_gpu: Option<u32>,
+        shared_gpu: Option<(u32, u64)>,
     ) -> Option<(usize, Option<DmaMapping>)> {
         let span = size.max(0x1000);
         let last = base.checked_add(span - 1)?;
@@ -4062,7 +4062,7 @@ impl<A: RmAlloc> Table<A> {
     fn shared_dma_va_taken(
         &self,
         client: u32,
-        shared_gpu: Option<u32>,
+        shared_gpu: Option<(u32, u64)>,
         base: u64,
         last: u64,
     ) -> bool {
