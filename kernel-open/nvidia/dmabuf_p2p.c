@@ -78,13 +78,14 @@ static atomic_t nv_rs_dmabuf_live_count = ATOMIC_INIT(0);
 static atomic_t nv_rs_dmabuf_release_seq = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_dmabuf_release_wq);
 
-/* Opt-in load-time flag permitting unpinned dynamic peer2peer importers (e.g. amdgpu, Intel xe,
- * ODP RDMA) when dma_buf_attach_revocable() is unavailable or not set. Kept off by default so
- * strict bounded-time revoke semantics remain the default on GPU removal. */
+/* Opt-in load-time flag permitting verified drain-on-notify unpinned dynamic peer2peer
+ * importers (amdgpu, mlx5_core ODP RDMA, nvme) when dma_buf_attach_revocable() is unavailable
+ * or not set. Kept off by default so strict bounded-time revoke semantics remain the default
+ * on GPU removal. */
 static bool dmabuf_p2p_dynamic;
 module_param(dmabuf_p2p_dynamic, bool, 0444);
 MODULE_PARM_DESC(dmabuf_p2p_dynamic,
-                 "Allow unpinned dynamic peer2peer dma-buf importers (amdgpu/xe/ODP RDMA) without dma_buf_attach_revocable (default: 0)");
+                 "Allow verified drain-on-notify unpinned dynamic peer2peer dma-buf importers (amdgpu/mlx5_core/nvme) without dma_buf_attach_revocable (default: 0)");
 
 static inline void nv_rs_dmabuf_invalidate(struct dma_buf *dmabuf)
 {
@@ -106,6 +107,28 @@ static inline bool nv_rs_dmabuf_try_get(struct dma_buf *dmabuf)
 #endif
 }
 
+static bool nv_rs_dmabuf_importer_drains_on_notify(struct dma_buf_attachment *attachment)
+{
+    const char *drv_name;
+
+    if (!attachment->dev || !attachment->dev->driver || !attachment->dev->driver->name)
+        return false;
+    drv_name = attachment->dev->driver->name;
+    /* Only admit unpinned dynamic importers verified to call dma_buf_unmap_attachment()
+     * from move_notify/invalidate_mappings so nv_rs_dmabuf_wait_idle() drains in bounded
+     * time on GPU removal:
+     * - amdgpu: amdgpu_dma_buf_move_notify -> ttm_bo_validate({}) -> amdgpu_ttm_backend_unbind
+     * - mlx5_core (mlx5_ib ODP): mlx5_ib_dmabuf_invalidate_cb -> ib_umem_dmabuf_unmap_pages
+     *   (pinned ib_umem_dmabuf_attach_pinned_ops is rejected in nv_rs_dmabuf_pin())
+     * - nvme: drains I/O and unmaps synchronously on invalidation
+     * Intel xe's Linux <= 6.12 move_notify evicts to XE_PL_SYSTEM without unmapping the
+     * exporter scatterlist, so xe and other unverified drivers require
+     * dma_buf_attach_revocable(). */
+    return strcmp(drv_name, "amdgpu") == 0 ||
+           strcmp(drv_name, "mlx5_core") == 0 ||
+           strcmp(drv_name, "nvme") == 0;
+}
+
 static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
 {
 #if defined(NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE)
@@ -115,10 +138,13 @@ static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
     if (!dmabuf_p2p_dynamic || !attachment->importer_ops)
         return false;
 #if defined(NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS)
-    return attachment->importer_ops->invalidate_mappings != NULL;
+    if (!attachment->importer_ops->invalidate_mappings)
+        return false;
 #else
-    return attachment->importer_ops->move_notify != NULL;
+    if (!attachment->importer_ops->move_notify)
+        return false;
 #endif
+    return nv_rs_dmabuf_importer_drains_on_notify(attachment);
 }
 
 static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
@@ -134,9 +160,9 @@ static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
     if (!attachment->peer2peer)
         return -EOPNOTSUPP;
     /* The GPU can go away under the importer (revoke): by default only revocable importers
-     * (dma_buf_attach_revocable()) may attach. With dmabuf_p2p_dynamic=1, dynamic importers
-     * providing move_notify (e.g. amdgpu, Intel xe, RDMA) may also attach for cross-vendor
-     * PCIe P2P and are notified via nv_rs_dmabuf_invalidate() on GPU removal. */
+     * (dma_buf_attach_revocable()) may attach. With dmabuf_p2p_dynamic=1, verified
+     * drain-on-notify dynamic importers (amdgpu, mlx5_core ODP RDMA, nvme) may also attach
+     * for cross-vendor PCIe P2P and are drained via nv_rs_dmabuf_invalidate() on GPU removal. */
     if (!nv_rs_dmabuf_attach_allowed(attachment))
         return -EOPNOTSUPP;
 
@@ -460,8 +486,8 @@ static void nv_rs_dmabuf_release(struct dma_buf *dmabuf)
  * hold in place — however, non-revocable pinned importers (such as ib_umem_dmabuf_attach_pinned_ops
  * with a warning-only move_notify, or kernels without CONFIG_DMABUF_MOVE_NOTIFY) cannot drain
  * their mappings on revoke. Only allow pin() when dma_buf_attach_revocable() guarantees bounded
- * revocation; unpinned dynamic peer2peer importers (amdgpu, Intel xe, ODP RDMA) do not call
- * pin() and remain admitted when dmabuf_p2p_dynamic=1. */
+ * revocation; verified drain-on-notify unpinned dynamic peer2peer importers (amdgpu,
+ * mlx5_core ODP RDMA, nvme) do not call pin() and remain admitted when dmabuf_p2p_dynamic=1. */
 static int nv_rs_dmabuf_pin(struct dma_buf_attachment *attachment)
 {
 #if defined(NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE)
