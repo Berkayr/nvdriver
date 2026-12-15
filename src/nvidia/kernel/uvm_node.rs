@@ -2627,6 +2627,18 @@ impl Backend for KernelUvmBackend {
         find_tree(gpu_va_space).is_some_and(|tree| tree.tlb_rollback_pending)
     }
 
+    fn flush_pending_external_rollback(
+        &mut self,
+        gpu_va_space: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space)
+            && let Err(st) = tree.ensure_ready()
+        {
+            return Ok(st);
+        }
+        Ok(status::OK)
+    }
+
     fn quarantine_uninvalidated_va_space(
         &mut self,
         gpu_va_space: u64,

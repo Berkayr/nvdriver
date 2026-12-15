@@ -11388,6 +11388,14 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
      * distinct producers cannot steal retry capacity across msleep(). */
     if (q->reserved > 0)
         q->reserved--;
+    if (nv_rs_pgraph_rc_inflight_stale) {
+        /* Channel instance was freed while this retry slept: drop the reservation
+         * without re-inserting so a recycled instance cannot inherit this fault. */
+        if (nv_rs_pgraph_rc_gpu_idle_locked(q))
+            q->gpu_id = 0;
+        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+        return true;
+    }
     for (i = 0; i < q->count; i++) {
         u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
         struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];

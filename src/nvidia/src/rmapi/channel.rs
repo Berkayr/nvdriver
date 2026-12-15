@@ -1489,6 +1489,7 @@ struct DeferredInstance {
     gpu: u32,
     id: u32,
     instance: Instance,
+    retired: bool,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1608,12 +1609,29 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Pins the instance block of channel `(client, handle)` for UVM retain `retained`.
-    /// An unknown channel needs no pin (UVM then gets instance 0). If the channel retires
-    /// while pinned, its block is recorded in `deferred_instances` and returned when the
-    /// last retain ends.
+    /// An unknown channel needs no pin (UVM then gets instance 0). Reserves the deferred
+    /// release record up front so retirement while pinned cannot lose the block on OOM.
     pub fn uvm_pin(&mut self, retained: u64, client: u32, handle: u32) -> NvStatus {
         let Some(ch) = self.channel(client, handle) else {
             return status::OK;
+        };
+        let has_deferred = self
+            .deferred_instances
+            .iter()
+            .flatten()
+            .any(|d| d.gpu == ch.gpu && d.instance.address == ch.instance.address);
+        let reserved_slot = if has_deferred {
+            None
+        } else {
+            match self.deferred_instances.insert(DeferredInstance {
+                gpu: ch.gpu,
+                id: ch.id,
+                instance: ch.instance,
+                retired: false,
+            }) {
+                Some(slot) => Some(slot),
+                None => return status::NO_MEMORY,
+            }
         };
         let pin = UvmPin {
             retained,
@@ -1622,12 +1640,18 @@ impl<A: RmAlloc> Table<A> {
         };
         match self.uvm_pins.insert(pin) {
             Some(_) => status::OK,
-            None => status::NO_MEMORY,
+            None => {
+                if let Some(slot) = reserved_slot {
+                    self.deferred_instances.clear_slot(slot);
+                }
+                status::NO_MEMORY
+            }
         }
     }
 
     /// Drops the pin of UVM retain `retained` and returns any retired instance block
     /// whose final pin just ended so the caller can return it to the engine pool.
+    /// Reclaims any unused reservation when release precedes channel retirement.
     pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
         let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
@@ -1648,10 +1672,24 @@ impl<A: RmAlloc> Table<A> {
                 && d.instance.address == address
             {
                 *slot = None;
-                return Some((d.gpu, d.id, d.instance));
+                return if d.retired {
+                    Some((d.gpu, d.id, d.instance))
+                } else {
+                    None
+                };
             }
         }
         None
+    }
+
+    /// Discards deferred channel instance records for `gpu` on runtime deactivation so
+    /// blocks from an old runtime generation can never enter a reactivated engine's free list.
+    pub fn clear_deferred_instances(&mut self, gpu: u32) {
+        for slot in self.deferred_instances.iter_mut() {
+            if slot.is_some_and(|d| d.gpu == gpu) {
+                *slot = None;
+            }
+        }
     }
 
     /// Drops the pin of UVM retain `retained` and recycles any retired instance block
@@ -5009,15 +5047,22 @@ impl<A: RmAlloc> Table<A> {
             self.system_roots.clear_slot(slot);
         }
         self.channels.clear_slot(index);
-        // A UVM retain pins the instance block: defer `instance_free` until the last
-        // retain on `(gpu, address)` drops, but always notify the UVM reclaimer that
-        // this channel no longer references its system page-directory root.
+        // A UVM retain pins the instance block: mark the pre-reserved deferred record as
+        // retired so the last `uvm_unpin` returns it to the engine pool without allocating
+        // during teardown, and always notify the UVM reclaimer that root refs are cleared.
         if self.uvm_pinned(channel.gpu, channel.instance.address) {
-            let _ = self.deferred_instances.insert(DeferredInstance {
-                gpu: channel.gpu,
-                id: channel.id,
-                instance: channel.instance,
-            });
+            let mut marked = false;
+            for slot in self.deferred_instances.iter_mut() {
+                if let Some(d) = slot.as_mut()
+                    && d.gpu == channel.gpu
+                    && d.instance.address == channel.instance.address
+                {
+                    d.retired = true;
+                    marked = true;
+                    break;
+                }
+            }
+            debug_assert!(marked, "uvm_pin must pre-reserve deferred_instances slot");
         } else {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
         }

@@ -3242,6 +3242,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                node.classes.channels.clear_deferred_instances(gpu_id);
                 node.recover_mem_mapper_map_pins(
                     &mut KernelOs,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),

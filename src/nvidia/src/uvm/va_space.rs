@@ -485,6 +485,15 @@ pub trait Backend {
     fn external_map_rollback_pending(&self, _gpu_va_space: u64) -> bool {
         false
     }
+    /// Resolves or rejects any pre-existing external-map TLB rollback on `gpu_va_space`
+    /// before acquiring a new external-memory pin, so a retry failure for an earlier
+    /// mapping cannot retain an unrelated allocation's pin.
+    fn flush_pending_external_rollback(
+        &mut self,
+        _gpu_va_space: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// Prevents further GPU access to `gpu_va_space` after an unconfirmed rollback TLB
     /// invalidate (for example by unbinding its page directory when no unstopped channels
     /// remain). Returns [`QuarantineOutcome::UnconfirmedUnset`] if UNSET was attempted
@@ -1694,6 +1703,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if self.map_count == R {
                 backend.external_map_table_full(gpu.id);
                 result = status::NO_MEMORY;
+                break;
+            }
+            let ready_status = backend.flush_pending_external_rollback(token)?;
+            if ready_status != status::OK {
+                result = ready_status;
                 break;
             }
             let pin = match backend.pin_external(memory.client, memory.object)? {
