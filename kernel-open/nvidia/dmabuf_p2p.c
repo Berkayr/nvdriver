@@ -78,6 +78,14 @@ static atomic_t nv_rs_dmabuf_live_count = ATOMIC_INIT(0);
 static atomic_t nv_rs_dmabuf_release_seq = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_dmabuf_release_wq);
 
+/* Opt-in flag permitting dynamic move_notify peer2peer importers (e.g. amdgpu, Intel xe,
+ * ib_umem_dmabuf) when dma_buf_attach_revocable() is unavailable or not set. Kept off by
+ * default so strict bounded-time revoke semantics remain the default on GPU removal. */
+static bool dmabuf_p2p_dynamic;
+module_param(dmabuf_p2p_dynamic, bool, 0644);
+MODULE_PARM_DESC(dmabuf_p2p_dynamic,
+                 "Allow dynamic move_notify peer2peer dma-buf importers (amdgpu/xe/RDMA) without dma_buf_attach_revocable (default: 0)");
+
 static inline void nv_rs_dmabuf_invalidate(struct dma_buf *dmabuf)
 {
 #ifdef NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS
@@ -98,6 +106,17 @@ static inline bool nv_rs_dmabuf_try_get(struct dma_buf *dmabuf)
 #endif
 }
 
+static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
+{
+#if defined(NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE)
+    if (dma_buf_attach_revocable(attachment))
+        return true;
+#endif
+    return READ_ONCE(dmabuf_p2p_dynamic) &&
+           attachment->importer_ops &&
+           attachment->importer_ops->move_notify;
+}
+
 static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
                                struct dma_buf_attachment *attachment)
 {
@@ -110,16 +129,12 @@ static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
      * declared they handle peer-to-peer memory (importer_ops->allow_peer2peer) may map it. */
     if (!attachment->peer2peer)
         return -EOPNOTSUPP;
-    /* The GPU can go away under the importer (revoke): only importers that invalidate and
-     * unmap within bounded time when told to may attach. Kernels without
-     * dma_buf_attach_revocable() have no such contract (move_notify only asks to remap "as soon
-     * as possible"), so they get no importers, only the CPU mmap. */
-#if defined(NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE)
-    if (!dma_buf_attach_revocable(attachment))
+    /* The GPU can go away under the importer (revoke): by default only revocable importers
+     * (dma_buf_attach_revocable()) may attach. With dmabuf_p2p_dynamic=1, dynamic importers
+     * providing move_notify (e.g. amdgpu, Intel xe, RDMA) may also attach for cross-vendor
+     * PCIe P2P and are notified via nv_rs_dmabuf_invalidate() on GPU removal. */
+    if (!nv_rs_dmabuf_attach_allowed(attachment))
         return -EOPNOTSUPP;
-#else
-    return -EOPNOTSUPP;
-#endif
 
     mutex_lock(&priv->lock);
     revoked = priv->revoked;
