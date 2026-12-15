@@ -115,11 +115,11 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
     }
 }
 
-struct LockGuard;
+pub(crate) struct LockGuard;
 
 impl LockGuard {
     #[inline(always)]
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe {
             nv_rs_rm_api_lock();
             Self
