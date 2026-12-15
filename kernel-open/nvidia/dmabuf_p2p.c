@@ -453,12 +453,18 @@ static void nv_rs_dmabuf_release(struct dma_buf *dmabuf)
  * attach") a static exporter with a dynamic importer gets its mapping cached at attach time, and
  * the importer's unmap of the cached table never reaches unmap_dma_buf: `mapped` would stay up
  * until detach and a revoke would wait for it. BAR1 memory never moves, so a pin has nothing to
- * hold in place and always succeeds (without CONFIG_DMABUF_MOVE_NOTIFY those kernels also pin
- * around every map). A pinned importer is still revoked through invalidate_mappings/move_notify;
- * attach admitted only importers that implement it. */
+ * hold in place — however, non-revocable pinned importers (such as ib_umem_dmabuf_attach_pinned_ops
+ * with a warning-only move_notify, or kernels without CONFIG_DMABUF_MOVE_NOTIFY) cannot drain
+ * their mappings on revoke. Only allow pin() when dma_buf_attach_revocable() guarantees bounded
+ * revocation; unpinned dynamic peer2peer importers (amdgpu, Intel xe, ODP RDMA) do not call
+ * pin() and remain admitted when dmabuf_p2p_dynamic=1. */
 static int nv_rs_dmabuf_pin(struct dma_buf_attachment *attachment)
 {
-    return 0;
+#if defined(NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE)
+    if (dma_buf_attach_revocable(attachment))
+        return 0;
+#endif
+    return -EOPNOTSUPP;
 }
 
 static void nv_rs_dmabuf_unpin(struct dma_buf_attachment *attachment)
