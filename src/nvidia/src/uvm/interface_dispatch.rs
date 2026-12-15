@@ -21,6 +21,7 @@ use crate::uvm::interface_abi::{
 };
 use core::num::NonZeroU64;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const NV_ERR_IN_USE: NvStatus = NvStatus(0x17);
@@ -651,6 +652,40 @@ struct DeviceSlot {
     retiring: bool,
     owns_page_fault_intr: bool,
     prefetch_faults_enabled: bool,
+}
+
+/// Handle-only view for fault queries that can run with interrupts disabled.
+pub struct FaultDeviceHandles {
+    slots: [AtomicU64; MAX_UVM_DEVICES],
+}
+
+impl Default for FaultDeviceHandles {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FaultDeviceHandles {
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { AtomicU64::new(0) }; MAX_UVM_DEVICES],
+        }
+    }
+
+    /// The caller serializes refreshes with device creation and destruction.
+    pub fn refresh<S: PmaStorage>(&self, registry: &UvmInterfaceRegistry<S>) {
+        for (slot, device) in self.slots.iter().zip(&registry.devices) {
+            slot.store(device.map_or(0, |d| d.handle), Ordering::Release);
+        }
+    }
+
+    pub fn contains(&self, device: u64) -> bool {
+        device != 0
+            && self
+                .slots
+                .iter()
+                .any(|slot| slot.load(Ordering::Acquire) == device)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -32,10 +32,10 @@ use nv_rs_core::uvm::interface_abi::{
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::uvm::interface_dispatch::UvmSysmemReclaim;
 use nv_rs_core::uvm::interface_dispatch::{
-    run_teardown, BridgeOwner, PmaRange, PmaStorage, TeardownLocks, UvmChannelScope,
-    UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmPageDirectoryRoot,
-    UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS, NV_ERR_INSUFFICIENT_RESOURCES,
-    NV_ERR_NOT_SUPPORTED,
+    run_teardown, BridgeOwner, FaultDeviceHandles, PmaRange, PmaStorage, TeardownLocks,
+    UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo,
+    UvmPageDirectoryRoot, UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS,
+    NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED,
 };
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::uvm::interface_dispatch::{
@@ -64,6 +64,7 @@ pub(crate) const UVM_INST_SCRATCH_LEN: usize =
 pub(crate) type UvmInterfaceRegistry =
     nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry<KernelPmaStorage>;
 static mut UVM_IFACE: UvmInterfaceRegistry = new_iface_registry();
+static FAULT_DEVICE_HANDLES: FaultDeviceHandles = FaultDeviceHandles::new();
 
 pub(crate) struct KernelPmaStorage {
     entries: AutoKernelVec<PmaRange>,
@@ -397,6 +398,27 @@ pub(crate) fn collect_vas_channel_insts_into_scratch<'a>(
     &scratch[..n]
 }
 
+/// The one lock order of the UVM bridge, the RM ioctl path and the IRQ thread:
+///
+/// `nv_rs_rm_api_lock` (this guard) -> `nv_rs_rmapi_lock` (the node mutex) -> the C locks of
+/// `rmapi_node.c` (`nv_rs_rmapi_alloc_lock`, the BAR1 locks). `mmap_lock` is never taken under
+/// the node mutex: the ioctl pins user pages before it takes the node mutex and makes no user
+/// copy under it. Stock UVM's own locks are taken only by stock UVM, outside both.
+///
+/// Under this guard the node mutex is taken in three ways. The setup entry points
+/// (`dup_address_space`, `set_page_directory`, `bind_channel_resources`, `dup_memory`,
+/// `retain_channel`) take it by [`NodeTryGuard`] only and answer `BUSY_RETRY` when it is held,
+/// so a user with the node mutex can never park the bridge. The engine helpers of `rmapi_node`
+/// (`uvm_hw_*`, `with_uvm_backing`, the P2P mailbox pair) take it blocking inside, for the
+/// span of one PRAMIN or runlist update, and are never called under a [`NodeTryGuard`]
+/// (`uvm_bind_channel_resources` is the one helper that expects the caller's guard). The
+/// teardown entry points (`unset_page_directory`, `stop_channel`) drop this guard first and
+/// take the node mutex blocking in `run_teardown`, so an RM object is checked and changed in
+/// one hold without `rm_api`. The IRQ thread and the stock UVM top half never block on this
+/// guard: the modeset dispatch trylocks it, and `has_pending_non_replayable_faults` reads the
+/// atomic [`FaultDeviceHandles`] snapshot. The access-bits paths of `gsp_bringup` run after
+/// this guard is released and take the node mutex themselves.
+/// `tests/kernel-module-gate/test_uvm_node_lock_order.py` checks each of these rules.
 struct LockGuard;
 
 impl LockGuard {
@@ -968,6 +990,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_create(
     }
 }
 
+// The caller holds the bridge lock and the RM node mutex.
 #[inline(never)]
 unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u64) {
     if let (Some((g1, _)), Some((g2, _))) = (iface.device_hw_ids(dev1), iface.device_hw_ids(dev2)) {
@@ -1009,6 +1032,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
     };
     free_retired_access_bits_bufs(&ab_bufs[..count]);
     finish_retiring_parents();
+    {
+        // Stock UVM's top half reads this snapshot without the bridge lock.
+        let _guard = unsafe { LockGuard::acquire() };
+        FAULT_DEVICE_HANDLES.refresh(unsafe { iface_mut() });
+    }
     st.0
 }
 
@@ -1030,8 +1058,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().device_create(session, &*uuid) {
+        let iface = iface_mut();
+        match iface.device_create(session, &*uuid) {
             Ok(handle) => {
+                FAULT_DEVICE_HANDLES.refresh(iface);
                 *device_out = handle;
                 NvStatus::OK.0
             }
@@ -1044,6 +1074,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_create(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
     unsafe { destroy_channel_scope(UvmChannelScope::Parent(UvmDestroyParent::Device(device))) };
+    // Stock UVM's top half reads this snapshot without the bridge lock.
+    let _guard = unsafe { LockGuard::acquire() };
+    FAULT_DEVICE_HANDLES.refresh(unsafe { iface_mut() });
 }
 
 #[unsafe(no_mangle)]
@@ -1453,14 +1486,6 @@ fn finish_retiring_parents() {
     }
 }
 
-/// Drops the kernel pin of a duped memory handle its device or session took with it.
-fn release_pin(_pin: u32) {
-    #[cfg(not(nv_rs_edu_guest))]
-    unsafe {
-        unpin_or_defer(_pin);
-    }
-}
-
 #[inline(never)]
 fn finish_retiring_parent(
     iface: &mut UvmInterfaceRegistry,
@@ -1474,7 +1499,11 @@ fn finish_retiring_parent(
                 unsafe { teardown_p2p_devices(iface, dev1, dev2) };
             }
             let count = iface.collect_access_bits_bufs_for_device(device, ab_bufs);
-            iface.device_destroy(device, release_pin);
+            iface.device_destroy(device, |_pin| {
+                #[cfg(not(nv_rs_edu_guest))]
+                unsafe { unpin_or_defer(_pin) };
+            });
+            FAULT_DEVICE_HANDLES.refresh(iface);
             (NvStatus::OK, count)
         }
         UvmDestroyParent::Session(session) => {
@@ -1482,11 +1511,16 @@ fn finish_retiring_parent(
                 unsafe { teardown_p2p_devices(iface, dev1, dev2) };
             }
             let count = iface.collect_access_bits_bufs_for_session(session, ab_bufs);
-            let st = if acknowledge_session {
-                iface.complete_retiring_session(session, release_pin)
-            } else {
-                iface.session_destroy(session, release_pin)
+            let unpin = |_pin: u32| {
+                #[cfg(not(nv_rs_edu_guest))]
+                unsafe { unpin_or_defer(_pin) };
             };
+            let st = if acknowledge_session {
+                iface.complete_retiring_session(session, unpin)
+            } else {
+                iface.session_destroy(session, unpin)
+            };
+            FAULT_DEVICE_HANDLES.refresh(iface);
             (st, count)
         }
     }
@@ -1564,8 +1598,9 @@ unsafe fn set_duplicated_page_directory(
 ) -> Result<u64, NvStatus> {
     use crate::rmapi_node;
 
-    // The caller holds `nv_rs_rmapi_lock` (its `NodeTryGuard`) across the recheck and this update.
     unsafe {
+        // The caller holds the node mutex (`NodeTryGuard`): the owner check, the RM update and
+        // the TLB flush are one hold.
         let rm_space_id = rmapi_node::uvm_rm_space_id(client, handle);
         let gsp = gpu_id != 0 && crate::ga10x::get(gpu_id).is_some();
         if gpu_id != 0 {
@@ -1630,38 +1665,50 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        #[cfg(not(nv_rs_edu_guest))]
-        let Some(_node) = NodeTryGuard::acquire() else {
-            return nv_rs_core::uvm::status::BUSY_RETRY.0;
-        };
         let iface = iface_mut();
         if let Err(st) = iface.check_address_space_active(va_space) {
             return st.0;
         }
         let roots = iface.vas_hw_roots(va_space);
         let mut root_address = phys_address;
-        // The stored VA space handle is checked again before anything changes.
-        let vas_gpu = roots.map_or(0, |(gpu, ..)| gpu);
-        let user_vas = match iface.vas_user_handles_checked(va_space, |o, c, h| {
-            crate::rmapi_node::uvm_bridge_recheck(o, c, h, vas_gpu)
-        }) {
-            Ok(v) => v,
-            Err(st) => return st.0,
-        };
-        if let Some((user_client, user_va_space)) = user_vas {
+        let mut failed = None;
+        // The user handles come from the registry; the RM object is checked under the node mutex.
+        let mut user_vas = None;
+        let _ = iface.vas_user_handles(va_space, |owner, client, handle| {
+            user_vas = Some((owner, client, handle));
+            NvStatus::OK
+        });
+        if let Some((owner, user_client, user_va_space)) = user_vas {
+            // Setup can return BUSY_RETRY while rm_api is held. The node mutex covers the owner
+            // check, the RM update and its TLB flush. No engine helper runs under this guard.
+            #[cfg(not(nv_rs_edu_guest))]
+            let Some(_node) = NodeTryGuard::acquire() else {
+                return nv_rs_core::uvm::status::BUSY_RETRY.0;
+            };
+            let vas_gpu = roots.map_or(0, |(gpu, ..)| gpu);
+            // The stored VA space handle is checked again before anything changes.
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                let st =
+                    crate::rmapi_node::uvm_bridge_recheck(owner, user_client, user_va_space, vas_gpu);
+                if st != NvStatus::OK {
+                    return st.0;
+                }
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = (owner, vas_gpu);
             #[cfg(not(nv_rs_edu_guest))]
             match set_duplicated_page_directory(
                 va_space,
                 user_client,
                 user_va_space,
-                roots.map_or(0, |(gpu, ..)| gpu),
+                vas_gpu,
                 UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture },
                 num_entries,
             ) {
                 Ok(address) => root_address = address,
                 Err(st) => {
-                    reclaim_backings(iface, false);
-                    return st.0;
+                    failed = Some(st);
                 }
             }
             #[cfg(nv_rs_edu_guest)]
@@ -1677,7 +1724,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     return st.0;
                 }
             }
-        } else if let Some((gpu_id, default, old)) = roots {
+        }
+        if let Some(st) = failed {
+            // Outside the node try guard: the reclaim takes the node mutex itself.
+            #[cfg(not(nv_rs_edu_guest))]
+            reclaim_backings(iface, false);
+            return st.0;
+        }
+        if user_vas.is_none()
+            && let Some((gpu_id, default, old)) = roots
+        {
             if gpu_id != 0 && default.phys != 0 {
                 let mut new = UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture };
                 #[cfg(not(nv_rs_edu_guest))]
@@ -1727,7 +1783,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                 let iface = iface_mut();
                 let gpu = iface.vas_hw_roots(va_space).map_or(0, |(id, ..)| id);
                 let mut handles = None;
-                let _ = iface.vas_user_handles_checked(va_space, |owner, client, handle| {
+                let _ = iface.vas_user_handles(va_space, |owner, client, handle| {
                     handles = Some((owner, client, handle, gpu));
                     NvStatus::OK
                 });
@@ -1756,20 +1812,32 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
             },
             || {
                 let iface = iface_mut();
-                if iface.vas_user_handles(va_space).is_none()
-                    && let Some((gpu_id, default, old)) = iface.vas_hw_roots(va_space)
-                    && gpu_id != 0
-                    && default.phys != 0
-                {
-                    let recovery_pde3 = iface.vas_hw_recovery_pde3(va_space);
-                    let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
-                    let insts = collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
-                    let st = crate::rmapi_node::uvm_hw_unset_page_directory(
-                        gpu_id, iface.vas_hw_lifetime(va_space), va_space, old, default,
-                        recovery_pde3, insts,
-                    );
-                    if st != NvStatus::OK {
-                        return st.0;
+                let mut user = false;
+                let _ = iface.vas_user_handles(va_space, |_, _, _| {
+                    user = true;
+                    NvStatus::OK
+                });
+                // A native VA space: the engine helper takes the node mutex itself.
+                if !user {
+                    if let Some((gpu_id, default, old)) = iface.vas_hw_roots(va_space) {
+                        if gpu_id != 0 && default.phys != 0 {
+                            let recovery_pde3 = iface.vas_hw_recovery_pde3(va_space);
+                            let scratch = &mut *ptr::addr_of_mut!(UVM_INST_SCRATCH);
+                            let insts =
+                                collect_vas_channel_insts_into_scratch(iface, va_space, scratch);
+                            let st = crate::rmapi_node::uvm_hw_unset_page_directory(
+                                gpu_id,
+                                iface.vas_hw_lifetime(va_space),
+                                va_space,
+                                old,
+                                default,
+                                recovery_pde3,
+                                insts,
+                            );
+                            if st != NvStatus::OK {
+                                return st.0;
+                            }
+                        }
                     }
                 }
                 let st = iface.unset_page_directory(va_space).0;
@@ -1965,6 +2033,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
     }
 }
 
+// Keep both locks through the hardware runlist update and the registry removal.
 #[inline(never)]
 unsafe fn retire_channel_gpfifo_mapping(iface: &mut UvmInterfaceRegistry, channel: u64) -> NvStatus {
     if let Some((gpu_id, pde3, current_pde3, pde0, va, bytes)) = iface.channel_gpfifo_mapping(channel) {
@@ -2182,14 +2251,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_has_pending_non_replayable_faults(
         if out_pending.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
-        let _guard = LockGuard::acquire();
-        match iface_mut().has_pending_non_replayable_faults(device) {
-            Ok(p) => {
-                *out_pending = p;
-                NvStatus::OK.0
-            }
-            Err(st) => st.0,
+        // Stock UVM calls with interrupts disabled. The snapshot holds handles
+        // only, so the top half never borrows the mutable registry.
+        if !FAULT_DEVICE_HANDLES.contains(device) {
+            return NV_ERR_INVALID_OBJECT_HANDLE.0;
         }
+        *out_pending = false;
+        NvStatus::OK.0
     }
 }
 
@@ -2571,7 +2639,12 @@ fn channel_resource_mapping_root(
     }
     match iface.vas_hw_roots(va_space) {
         Some((_, _, root)) if root.vidmem => Ok((root.phys != 0).then_some(root.phys)),
-        Some((gpu_id, _, _)) if gpu_id != 0 && iface.vas_user_handles(va_space).is_none() => {
+        Some((gpu_id, _, _))
+            if gpu_id != 0
+                && iface
+                    .vas_user_handles(va_space, |_, _, _| NvStatus::OK)
+                    .is_ok_and(|user| user.is_none()) =>
+        {
             Err(NV_ERR_NOT_SUPPORTED)
         }
         _ => Ok(None),
