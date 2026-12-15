@@ -1674,7 +1674,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         let mut failed = None;
         // The user handles come from the registry; the RM object is checked under the node mutex.
         let mut user_vas = None;
-        let _ = iface.vas_user_handles(va_space, |owner, client, handle| {
+        let _ = iface.vas_user_handles_checked(va_space, |owner, client, handle| {
             user_vas = Some((owner, client, handle));
             NvStatus::OK
         });
@@ -1783,7 +1783,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                 let iface = iface_mut();
                 let gpu = iface.vas_hw_roots(va_space).map_or(0, |(id, ..)| id);
                 let mut handles = None;
-                let _ = iface.vas_user_handles(va_space, |owner, client, handle| {
+                let _ = iface.vas_user_handles_checked(va_space, |owner, client, handle| {
                     handles = Some((owner, client, handle, gpu));
                     NvStatus::OK
                 });
@@ -1813,7 +1813,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
             || {
                 let iface = iface_mut();
                 let mut user = false;
-                let _ = iface.vas_user_handles(va_space, |_, _, _| {
+                let _ = iface.vas_user_handles_checked(va_space, |_, _, _| {
                     user = true;
                     NvStatus::OK
                 });
@@ -2642,7 +2642,7 @@ fn channel_resource_mapping_root(
         Some((gpu_id, _, _))
             if gpu_id != 0
                 && iface
-                    .vas_user_handles(va_space, |_, _, _| NvStatus::OK)
+                    .vas_user_handles_checked(va_space, |_, _, _| NvStatus::OK)
                     .is_ok_and(|user| user.is_none()) =>
         {
             Err(NV_ERR_NOT_SUPPORTED)
