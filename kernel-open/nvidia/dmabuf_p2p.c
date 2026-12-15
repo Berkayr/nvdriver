@@ -78,13 +78,13 @@ static atomic_t nv_rs_dmabuf_live_count = ATOMIC_INIT(0);
 static atomic_t nv_rs_dmabuf_release_seq = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_dmabuf_release_wq);
 
-/* Opt-in flag permitting dynamic move_notify peer2peer importers (e.g. amdgpu, Intel xe,
- * ib_umem_dmabuf) when dma_buf_attach_revocable() is unavailable or not set. Kept off by
- * default so strict bounded-time revoke semantics remain the default on GPU removal. */
+/* Opt-in load-time flag permitting unpinned dynamic peer2peer importers (e.g. amdgpu, Intel xe,
+ * ODP RDMA) when dma_buf_attach_revocable() is unavailable or not set. Kept off by default so
+ * strict bounded-time revoke semantics remain the default on GPU removal. */
 static bool dmabuf_p2p_dynamic;
-module_param(dmabuf_p2p_dynamic, bool, 0644);
+module_param(dmabuf_p2p_dynamic, bool, 0444);
 MODULE_PARM_DESC(dmabuf_p2p_dynamic,
-                 "Allow dynamic move_notify peer2peer dma-buf importers (amdgpu/xe/RDMA) without dma_buf_attach_revocable (default: 0)");
+                 "Allow unpinned dynamic peer2peer dma-buf importers (amdgpu/xe/ODP RDMA) without dma_buf_attach_revocable (default: 0)");
 
 static inline void nv_rs_dmabuf_invalidate(struct dma_buf *dmabuf)
 {
@@ -112,9 +112,13 @@ static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
     if (dma_buf_attach_revocable(attachment))
         return true;
 #endif
-    return READ_ONCE(dmabuf_p2p_dynamic) &&
-           attachment->importer_ops &&
-           attachment->importer_ops->move_notify;
+    if (!dmabuf_p2p_dynamic || !attachment->importer_ops)
+        return false;
+#if defined(NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS)
+    return attachment->importer_ops->invalidate_mappings != NULL;
+#else
+    return attachment->importer_ops->move_notify != NULL;
+#endif
 }
 
 static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
