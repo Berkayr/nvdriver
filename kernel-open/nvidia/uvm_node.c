@@ -316,7 +316,7 @@ int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
         return 0;
     }
     /* Order 2 = 4 pages = 16 KiB = 512 x 32-byte NVC369_BUF_ENTRY slots. */
-    p = alloc_pages(GFP_KERNEL | __GFP_ZERO, 2);
+    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, 2);
     if (!p)
         return -ENOMEM;
     *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
@@ -724,7 +724,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         return route;
     if (route == 1)
         return 0;
-    buf = kvmalloc(size ? size : 1, GFP_KERNEL);
+    buf = kvmalloc(size ? size : 1, GFP_KERNEL_ACCOUNT);
     if (!buf)
         return -ENOMEM;
     if (size && copy_from_user(buf, (void __user *)arg, size)) {

@@ -2167,7 +2167,7 @@ void nv_rs_rmapi_kvfree(void *ptr);
 
 void *nv_rs_rmapi_kvzalloc(size_t size)
 {
-    void *ptr = kvzalloc(size, GFP_KERNEL);
+    void *ptr = kvzalloc(size, GFP_KERNEL_ACCOUNT);
     if (ptr)
         atomic64_inc(&nv_rs_rmapi_kvalloc_live);
     return ptr;
@@ -2682,7 +2682,7 @@ static inline bool nv_rs_rmapi_dma_single_sg_base(const struct nv_rs_rmapi_dma_m
 
 static struct nv_rs_rmapi_dma_map *nv_rs_rmapi_dma_map_alloc(u64 count)
 {
-    struct nv_rs_rmapi_dma_map *dm = kvmalloc(struct_size(dm, encoded, count), GFP_KERNEL);
+    struct nv_rs_rmapi_dma_map *dm = kvmalloc(struct_size(dm, encoded, count), GFP_KERNEL_ACCOUNT);
 
     if (dm)
         memset(dm, 0, sizeof(*dm));
@@ -3186,7 +3186,7 @@ static bool nv_rs_rmapi_shared_grow(void)
     cap = nv_rs_rmapi_shared_cap ? nv_rs_rmapi_shared_cap * 2 : NV_RS_RMAPI_SHARED_INITIAL;
     if (cap > max)
         cap = max;
-    grown = kvzalloc(array_size((size_t)cap, sizeof(*grown)), GFP_KERNEL);
+    grown = kvzalloc(array_size((size_t)cap, sizeof(*grown)), GFP_KERNEL_ACCOUNT);
     if (!grown)
         return false;
     if (nv_rs_rmapi_shared_extents) {
@@ -3506,7 +3506,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
         mmap_read_unlock(mm);
         return status;
     }
-    alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL);
+    alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL_ACCOUNT);
     if (!alloc) {
         mmap_read_unlock(mm);
         nv_rs_rmapi_shared_release(extent);
@@ -3542,7 +3542,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
         if (cache == NV_RS_PINNED_RANGE_REFUSED)
             status = NV_RS_STATUS_INVALID_ADDRESS;
         if (!status && source_count) {
-            sources = kvmalloc_array(source_count, sizeof(*sources), GFP_KERNEL);
+            sources = kvmalloc_array(source_count, sizeof(*sources), GFP_KERNEL_ACCOUNT);
             if (!sources)
                 status = NV_RS_STATUS_NO_MEMORY;
             else if ((taken = nv_rs_rmapi_pin_retain(set, sources, source_count)) != source_count)
@@ -3661,7 +3661,7 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     if (!ok)
         return -ENOMEM;
 
-    dma_addrs = kvmalloc_array(count, sizeof(*dma_addrs), GFP_KERNEL);
+    dma_addrs = kvmalloc_array(count, sizeof(*dma_addrs), GFP_KERNEL_ACCOUNT);
     if (!dma_addrs) {
         nv_rs_rmapi_unreserve(count, true);
         return -ENOMEM;
@@ -3707,7 +3707,7 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
         rel_work->release_owner = release_owner;
     }
 
-    alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL);
+    alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL_ACCOUNT);
     if (!alloc) {
         kfree(rel_work);
         kvfree(dma_addrs);
@@ -3808,7 +3808,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         if (attempt || !nv_rs_rmapi_pool_fit_memory_max(count, nv_rs_rmapi_dma_map_pages(count)))
             return NV_RS_STATUS_NO_MEMORY;
     }
-    alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL);
+    alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL_ACCOUNT);
     if (!alloc) {
         nv_rs_rmapi_unreserve_record(count, count, false);
         return NV_RS_STATUS_NO_MEMORY;
@@ -3980,7 +3980,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_ou
         return NV_RS_STATUS_NO_MEMORY;
     }
 
-    alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
+    alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL_ACCOUNT);
     if (!alloc) {
         dma_free_coherent(dev, bytes, cpu, dma);
         nv_rs_rmapi_unreserve(count, false);
@@ -4001,7 +4001,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_ou
     alloc->coherent_dev = get_device(dev);
     alloc->coherent_bytes = bytes;
 
-    dm = kvzalloc(struct_size(dm, encoded, 1), GFP_KERNEL);
+    dm = kvzalloc(struct_size(dm, encoded, 1), GFP_KERNEL_ACCOUNT);
     if (!dm) {
         dma_free_coherent(dev, bytes, cpu, dma);
         put_device(alloc->coherent_dev);
@@ -4797,7 +4797,7 @@ static int nv_rs_rmapi_alloc_ensure_sorted_pfns(struct nv_rs_rmapi_alloc *alloc)
                                       nv_rs_rmapi_total_max_pages(),
                                       nv_rs_rmapi_memory_max_pages()))
         return -ENOMEM;
-    pfns = kvmalloc_array((size_t)alloc->count, sizeof(*pfns), GFP_KERNEL);
+    pfns = kvmalloc_array((size_t)alloc->count, sizeof(*pfns), GFP_KERNEL_ACCOUNT);
     if (!pfns) {
         nv_rs_alloc_reg_uncharge_extra(charge, alloc->user_pinned);
         return -ENOMEM;
@@ -4890,7 +4890,7 @@ static int nv_rs_rmapi_dma_map_ensure_sorted_pfns(struct nv_rs_rmapi_dma_map *dm
                                       nv_rs_rmapi_total_max_pages(),
                                       nv_rs_rmapi_memory_max_pages()))
         return -ENOMEM;
-    pfns = kvmalloc_array((size_t)dm->mapped_pages_count, sizeof(*pfns), GFP_KERNEL);
+    pfns = kvmalloc_array((size_t)dm->mapped_pages_count, sizeof(*pfns), GFP_KERNEL_ACCOUNT);
     if (!pfns) {
         nv_rs_alloc_reg_uncharge_extra(charge, dm->user_pinned);
         return -ENOMEM;
@@ -4953,7 +4953,7 @@ static int nv_rs_rmapi_subranges_overlap(struct nv_rs_rmapi_alloc *a, u64 a_star
     }
     if (s_len > SIZE_MAX / sizeof(*pfns))
         return -ENOMEM;
-    pfns = kvmalloc_array((size_t)s_len, sizeof(*pfns), GFP_KERNEL);
+    pfns = kvmalloc_array((size_t)s_len, sizeof(*pfns), GFP_KERNEL_ACCOUNT);
     if (!pfns)
         return -ENOMEM;
     for (i = 0; i < s_len; i++)
@@ -5564,7 +5564,7 @@ static int nv_rs_rmapi_range_has_duplicate_pfns(struct nv_rs_rmapi_alloc *alloc,
     }
     if (len > SIZE_MAX / sizeof(*pfns))
         return -ENOMEM;
-    pfns = kvmalloc_array((size_t)len, sizeof(*pfns), GFP_KERNEL);
+    pfns = kvmalloc_array((size_t)len, sizeof(*pfns), GFP_KERNEL_ACCOUNT);
     if (!pfns)
         return -ENOMEM;
     for (i = 0; i < len; i++) {
@@ -5852,7 +5852,7 @@ static bool nv_rs_dma_peer_set_collect_locked(struct nv_rs_dma_peer_set *set,
                 set->collected = false;
                 return false;
             }
-            next = kvmalloc_array(new_cap, sizeof(*next), GFP_KERNEL);
+            next = kvmalloc_array(new_cap, sizeof(*next), GFP_KERNEL_ACCOUNT);
             if (!next) {
                 set->collected = false;
                 return false;
@@ -6244,7 +6244,7 @@ int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
     if (!ok)
         return -ENOMEM;
 
-    alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
+    alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL_ACCOUNT);
     if (!alloc) {
         nv_rs_rmapi_unreserve_record(count, count, true);
         return -ENOMEM;
@@ -7505,7 +7505,7 @@ static u32 nv_rs_build_bar1_scatter(const struct nv_rs_rmapi_file *context, u64 
 
     if (!extents || count == 0 || count > 65536)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    sc = kvzalloc(struct_size(sc, segs, count), GFP_KERNEL);
+    sc = kvzalloc(struct_size(sc, segs, count), GFP_KERNEL_ACCOUNT);
     if (!sc)
         return NV_RS_STATUS_NO_MEMORY;
     sc->count = (u32)count;
@@ -8779,7 +8779,7 @@ static int nv_rs_dmabuf_extents_reserve(struct nv_rs_dmabuf_extents *e, u32 more
     if (e->count + more <= e->cap)
         return 0;
     cap = min_t(u32, max_t(u32, e->count + more, e->cap * 2), NV_RS_DMABUF_MAX_EXTENTS);
-    grown = kvmalloc_array(cap, sizeof(*grown), GFP_KERNEL);
+    grown = kvmalloc_array(cap, sizeof(*grown), GFP_KERNEL_ACCOUNT);
     if (!grown)
         return -ENOMEM;
     if (e->count)
@@ -8822,7 +8822,7 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
             return 0x00000056u; /* NV_ERR_NOT_SUPPORTED */
         kvfree(e->scratch);
         e->scratch_cap = 0;
-        e->scratch = kvmalloc_array(res->num_ranges, sizeof(*e->scratch), GFP_KERNEL);
+        e->scratch = kvmalloc_array(res->num_ranges, sizeof(*e->scratch), GFP_KERNEL_ACCOUNT);
         if (!e->scratch)
             return 0x00000051u; /* NV_ERR_NO_MEMORY */
         e->scratch_cap = res->num_ranges;
@@ -9247,7 +9247,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (length <= sizeof(params_buf)) {
             params = params_buf;
         } else {
-            params = kvmalloc(length, GFP_KERNEL);
+            params = kvmalloc(length, GFP_KERNEL_ACCOUNT);
             if (!params) {
                 result = -ENOMEM;
                 goto out;
@@ -9260,7 +9260,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
         if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in, &nested_out,
                                     &nested_len) == 1 && nested_len) {
-            nested = kvmalloc(nested_len, GFP_KERNEL);
+            nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
                 result = -ENOMEM;
                 goto out;

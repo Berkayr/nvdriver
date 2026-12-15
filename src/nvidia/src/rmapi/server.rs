@@ -32,10 +32,21 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
+/// Reserved range of internal client handles used by the driver outside the user handle
+/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, and future internal
+/// clients). Non-kernel callers may never allocate or collide with any handle in this range.
+pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
 /// Client handles the driver uses outside this server: the GSP-RM golden-context client
 /// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
 pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
 pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+
+/// Returns `true` if `handle` falls in the driver's reserved internal client range (including
+/// the legacy `0xc1d0_f000` modeset handle).
+pub const fn is_reserved_internal_client(handle: u32) -> bool {
+    (handle >= INTERNAL_CLIENT_FIRST && handle <= INTERNAL_CLIENT_LAST) || handle == 0xc1d0_f000
+}
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
@@ -1326,12 +1337,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root)
-                || matches!(
-                    request.root,
-                    INTERNAL_CLIENT_GOLDEN | INTERNAL_CLIENT_MODESET_VRAM
-                )
-            {
+            if self.client_exists(request.root) || is_reserved_internal_client(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root

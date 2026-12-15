@@ -521,6 +521,9 @@ const MIRROR_BUCKETS_LEN: usize = 2048;
 /// A CUDA context takes 54, and all GPUs share the table: enough for two GPUs with as many contexts as
 /// `ga10x_objects` has channel groups for (85 each, 9,180 mirrors).
 const MAX_MIRRORS: usize = 16384;
+/// Per-owner quota for non-kernel files so one unprivileged client cannot exhaust the
+/// entire global mirror table and starve other clients on GSP-RM.
+const MAX_MIRRORS_PER_OWNER: usize = MAX_MIRRORS / 2;
 // hash chains store `slot_index + 1` in a u16
 const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
@@ -847,6 +850,18 @@ fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
 
 fn add(m: Mirror) -> bool {
     let t = table();
+    if m.owner != 0 && m.owner != nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER {
+        let mut owned = 0usize;
+        let hi = mirror_hi();
+        for e in &t[..hi] {
+            if e.used && e.owner == m.owner {
+                owned += 1;
+                if owned >= MAX_MIRRORS_PER_OWNER {
+                    return false;
+                }
+            }
+        }
+    }
     let Some(idx) = t.iter().position(|e| !e.used) else {
         return false;
     };
@@ -10072,7 +10087,7 @@ mod tests {
             let obj = 0x7000_0000u32 + (i as u32);
             if add(Mirror {
                 gpu,
-                owner: 1,
+                owner: 100 + (i as u64 & 1),
                 client,
                 parent: client,
                 object: obj,
@@ -10141,7 +10156,7 @@ mod tests {
             let obj = 0x7100_0000u32 + (i as u32);
             let _ = add(Mirror {
                 gpu,
-                owner: 1,
+                owner: 100 + (i as u64 % 3),
                 client,
                 parent: client,
                 object: obj,
@@ -10201,7 +10216,7 @@ mod tests {
             let obj = 0x7200_0000u32 + (i as u32);
             let _ = add(Mirror {
                 gpu,
-                owner: 1,
+                owner: 100 + (i as u64 % 3),
                 client,
                 parent: client,
                 object: obj,
