@@ -433,6 +433,9 @@ if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     fi
 fi
 
+SAVED_DEV_UID=0
+SAVED_DEV_GID=0
+SAVED_DEV_MODE_DEC=438
 DEVFILE_INSMOD_ARGS=()
 if [ -r /proc/driver/nvidia/params ]; then
     while IFS=: read -r _df_key _df_val; do
@@ -440,14 +443,44 @@ if [ -r /proc/driver/nvidia/params ]; then
         _df_val="${_df_val%"${_df_val##*[![:space:]]}"}"
         case "$_df_key" in
             DeviceFileUID)
-                [[ "$_df_val" =~ ^[0-9]+$ ]] && DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileUID=${_df_val}") ;;
+                if [[ "$_df_val" =~ ^[0-9]+$ ]]; then
+                    SAVED_DEV_UID="$((10#$_df_val))"
+                    DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileUID=${SAVED_DEV_UID}")
+                fi ;;
             DeviceFileGID)
-                [[ "$_df_val" =~ ^[0-9]+$ ]] && DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileGID=${_df_val}") ;;
+                if [[ "$_df_val" =~ ^[0-9]+$ ]]; then
+                    SAVED_DEV_GID="$((10#$_df_val))"
+                    DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileGID=${SAVED_DEV_GID}")
+                fi ;;
             DeviceFileMode)
-                [[ "$_df_val" =~ ^[0-9]+$ ]] && DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileMode=${_df_val}") ;;
+                if [[ "$_df_val" =~ ^[0-9]+$ ]]; then
+                    SAVED_DEV_MODE_DEC="$((10#$_df_val))"
+                    DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileMode=${SAVED_DEV_MODE_DEC}")
+                fi ;;
         esac
     done < /proc/driver/nvidia/params
 fi
+
+sync_runtime_udev_policy() {
+    local uid="$1" gid="$2" mode_dec="$3" mode_oct attrs
+    mode_oct=$(printf '%04o' "$(( mode_dec & 0666 ))")
+    attrs="OWNER=\"${uid}\", GROUP=\"${gid}\", MODE=\"${mode_oct}\""
+    mkdir -p /run/udev/rules.d
+    # Lexicographically higher than /etc/udev/rules.d/72-nvidia-rs.rules so udev applies the
+    # saved reload policy to early add events emitted when insmod registers the device nodes.
+    cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<EOF
+# Runtime override synced by reload_stage1.sh to match the saved DeviceFile policy.
+KERNEL=="nvidiactl", ${attrs}
+KERNEL=="nvidia[0-9]*", ${attrs}
+KERNEL=="nvidia-modeset", ${attrs}
+KERNEL=="nvidia-uvm", ${attrs}
+KERNEL=="nvidia-rs-rmapi-ctl", ${attrs}
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${attrs}
+KERNEL=="nvidia-rs-uvm", ${attrs}, SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", ${attrs}, SYMLINK+="nvidia-modeset"
+EOF
+    udevadm control --reload-rules || true
+}
 
 if [ -e /sys/module/nvidia_rs ]; then
     if ! rmmod nvidia_rs; then
@@ -464,6 +497,9 @@ MASK
 
 modprobe drm_ttm_helper || true
 modprobe video || true
+
+# Install the runtime udev override before insmod so early device add events cannot widen modes.
+sync_runtime_udev_policy "${SAVED_DEV_UID}" "${SAVED_DEV_GID}" "${SAVED_DEV_MODE_DEC}"
 
 # uvm_sysfs_compat: libcuda checks /sys/module/nvidia_uvm/initstate before it opens /dev/nvidia-uvm and otherwise
 # asks nvidia-modprobe -u for the stock module (masked above): without it cuInit fails with 999
@@ -490,45 +526,6 @@ fi
 apply_devnode_policy /dev/nvidia-modeset
 insmod "${STOCK_DRM}" modeset=1
 
-# Install a runtime udev rule override matching the live module's DeviceFile policy before
-# triggering udev add events so persistent 72-nvidia-rs.rules cannot transiently widen modes.
-sync_runtime_udev_policy() {
-    local params="/proc/driver/nvidia/params"
-    local uid=0 gid=0 mode_dec=438 mode_oct attrs key val
-    if [ -r "$params" ]; then
-        while IFS=: read -r key val; do
-            val="${val#"${val%%[![:space:]]*}"}"
-            val="${val%"${val##*[![:space:]]}"}"
-            case "$key" in
-                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && uid="$((10#$val))" ;;
-                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && gid="$((10#$val))" ;;
-                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && mode_dec="$((10#$val))" ;;
-            esac
-        done < "$params"
-    fi
-    mode_oct=$(printf '%04o' "$(( mode_dec & 0666 ))")
-    attrs="MODE=\"${mode_oct}\""
-    [ "$uid" -eq 0 ] || attrs="OWNER=\"${uid}\", ${attrs}"
-    [ "$gid" -eq 0 ] || attrs="GROUP=\"${gid}\", ${attrs}"
-    mkdir -p /run/udev/rules.d
-    cat > /run/udev/rules.d/72-nvidia-rs.rules <<EOF
-# Runtime override synced by reload_stage1.sh to match /proc/driver/nvidia/params.
-KERNEL=="nvidiactl", ${attrs}
-KERNEL=="nvidia[0-9]*", ${attrs}
-KERNEL=="nvidia-modeset", ${attrs}
-KERNEL=="nvidia-uvm", ${attrs}
-KERNEL=="nvidia-rs-rmapi-ctl", ${attrs}
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${attrs}
-KERNEL=="nvidia-rs-uvm", ${attrs}, SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", ${attrs}, SYMLINK+="nvidia-modeset"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
-EOF
-    udevadm control --reload-rules || true
-}
-
-sync_runtime_udev_policy
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true

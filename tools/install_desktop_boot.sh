@@ -306,6 +306,7 @@ SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TA
 SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
 EOF
 chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
+rm -f /run/udev/rules.d/72-nvidia-rs.rules /run/udev/rules.d/73-nvidia-rs-runtime.rules
 udevadm control --reload-rules
 
 echo "=== 4. Installing early boot loader (/usr/local/sbin/nvidia-rs-boot.sh, started by ${INIT_SYSTEM}) ==="
