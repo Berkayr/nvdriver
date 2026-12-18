@@ -239,43 +239,48 @@ install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
 depmod -a "${KVER}"
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
+# Read the persistent modprobe.d configuration (the same source nvidia-rs-boot.sh uses) so
+# udev rules never grant broader access than the boot-loaded module policy.
 UDEV_DEV_UID=0
 UDEV_DEV_GID=0
 UDEV_DEV_MODE_VAL=438
-if [ -r /proc/driver/nvidia/params ]; then
-    while IFS=: read -r _uk _uv; do
-        _uv="${_uv#"${_uv%%[![:space:]]*}"}"
-        _uv="${_uv%"${_uv##*[![:space:]]}"}"
-        case "$_uk" in
-            DeviceFileUID) [[ "$_uv" =~ ^[0-9]+$ ]] && UDEV_DEV_UID="$((10#$_uv))" ;;
-            DeviceFileGID) [[ "$_uv" =~ ^[0-9]+$ ]] && UDEV_DEV_GID="$((10#$_uv))" ;;
-            DeviceFileMode) [[ "$_uv" =~ ^[0-9]+$ ]] && UDEV_DEV_MODE_VAL="$((10#$_uv))" ;;
+_parse_udev_modprobe_line() {
+    local _kw _mod _rest _tok _v
+    read -r _kw _mod _rest <<< "$1"
+    [ "$_kw" = "options" ] || return 0
+    case "$_mod" in nvidia_rs|nvidia) ;; *) return 0 ;; esac
+    read -r -a _toks <<< "$_rest"
+    for _tok in "${_toks[@]}"; do
+        case "$_tok" in
+            \#*) break ;;
+            NVreg_DeviceFileUID=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_UID="$((_v))" ;;
+            NVreg_DeviceFileGID=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_GID="$((_v))" ;;
+            NVreg_DeviceFileMode=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_MODE_VAL="$((_v))" ;;
         esac
-    done < /proc/driver/nvidia/params
-else
-    for _mp_conf in /etc/modprobe.d/*.conf; do
-        [ -r "$_mp_conf" ] || continue
-        while read -r _kw _mod _rest; do
-            [ "$_kw" = "options" ] || continue
-            case "$_mod" in nvidia_rs|nvidia) ;; *) continue ;; esac
-            read -r -a _toks <<< "$_rest"
-            for _tok in "${_toks[@]}"; do
-                case "$_tok" in
-                    \#*) break ;;
-                    NVreg_DeviceFileUID=*)
-                        _v="${_tok#*=}"
-                        [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_UID="$((_v))" ;;
-                    NVreg_DeviceFileGID=*)
-                        _v="${_tok#*=}"
-                        [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_GID="$((_v))" ;;
-                    NVreg_DeviceFileMode=*)
-                        _v="${_tok#*=}"
-                        [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_MODE_VAL="$((_v))" ;;
-                esac
-            done
-        done < "$_mp_conf"
     done
-fi
+}
+for _mp_conf in /etc/modprobe.d/*.conf; do
+    [ -r "$_mp_conf" ] || continue
+    _line=""
+    while IFS= read -r _part || [ -n "$_part" ]; do
+        if [[ "$_part" == *\\ ]]; then
+            _line+="${_part%\\} "
+            continue
+        fi
+        _line+="$_part"
+        _parse_udev_modprobe_line "$_line"
+        _line=""
+    done < "$_mp_conf"
+    if [ -n "$_line" ]; then
+        _parse_udev_modprobe_line "$_line"
+    fi
+done
 UDEV_DEV_MODE=$(printf '%04o' "$(( UDEV_DEV_MODE_VAL & 0666 ))")
 UDEV_DEV_ATTRS="MODE=\"${UDEV_DEV_MODE}\""
 if [ "$UDEV_DEV_UID" -ne 0 ]; then
@@ -406,22 +411,37 @@ modprobe drm_ttm_helper || true
 modprobe video || true
 
 DEVFILE_INSMOD_ARGS=()
+_parse_boot_modprobe_line() {
+    local _kw _mod _rest _tok
+    read -r _kw _mod _rest <<< "$1"
+    [ "$_kw" = "options" ] || return 0
+    case "$_mod" in nvidia_rs|nvidia) ;; *) return 0 ;; esac
+    read -r -a _toks <<< "$_rest"
+    for _tok in "${_toks[@]}"; do
+        case "$_tok" in
+            \#*) break ;;
+            NVreg_DeviceFileUID=*|NVreg_DeviceFileGID=*|NVreg_DeviceFileMode=*)
+                if [[ "${_tok#*=}" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]]; then
+                    DEVFILE_INSMOD_ARGS+=("$_tok")
+                fi ;;
+        esac
+    done
+}
 for _mp_conf in /etc/modprobe.d/*.conf; do
     [ -r "$_mp_conf" ] || continue
-    while read -r _kw _mod _rest; do
-        [ "$_kw" = "options" ] || continue
-        case "$_mod" in nvidia_rs|nvidia) ;; *) continue ;; esac
-        read -r -a _toks <<< "$_rest"
-        for _tok in "${_toks[@]}"; do
-            case "$_tok" in
-                \#*) break ;;
-                NVreg_DeviceFileUID=*|NVreg_DeviceFileGID=*|NVreg_DeviceFileMode=*)
-                    if [[ "${_tok#*=}" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]]; then
-                        DEVFILE_INSMOD_ARGS+=("$_tok")
-                    fi ;;
-            esac
-        done
+    _line=""
+    while IFS= read -r _part || [ -n "$_part" ]; do
+        if [[ "$_part" == *\\ ]]; then
+            _line+="${_part%\\} "
+            continue
+        fi
+        _line+="$_part"
+        _parse_boot_modprobe_line "$_line"
+        _line=""
     done < "$_mp_conf"
+    if [ -n "$_line" ]; then
+        _parse_boot_modprobe_line "$_line"
+    fi
 done
 
 if [ ! -d /sys/module/nvidia_rs ]; then
