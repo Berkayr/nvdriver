@@ -412,10 +412,10 @@ pub const fn wpr_params_for_profile(
 ) -> GspFamilyWprParams {
     use super::chip_arch::ArchFamily;
     let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
-    let is_gb_tegra = matches!(
-        profile.family,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
-    ) && profile.boot42_impl == 0xb;
+    let is_gb_tegra = (matches!(profile.family, ArchFamily::Blackwell1)
+        && profile.boot42_impl == 0xb)
+        || (matches!(profile.family, ArchFamily::Blackwell2)
+            && matches!(profile.boot42_impl, 0xb | 0xc));
 
     match profile.family {
         ArchFamily::Turing => GspFamilyWprParams {
@@ -1740,7 +1740,7 @@ impl GspFirmwareChipFamily {
             (ArchFamily::Hopper, _) => Self::Gh100,
             (ArchFamily::Blackwell1, 0xb) => Self::Gb10y,
             (ArchFamily::Blackwell1, _) => Self::Gb10x,
-            (ArchFamily::Blackwell2, 0xb) => Self::Gb20y,
+            (ArchFamily::Blackwell2, 0xb | 0xc) => Self::Gb20y,
             (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self::Gb20x,
             _ => Self::Null,
         }
