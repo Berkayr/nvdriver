@@ -287,6 +287,33 @@ if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
     GDM_WAS_ACTIVE=1
 fi
 
+# Apply configured DeviceFileUID/GID/Mode from /proc/driver/nvidia/params (inlined because
+# reload_stage1.sh runs standalone without sourcing bind_dev_nodes.sh's CLI entrypoint).
+apply_devnode_policy() {
+    local params="/proc/driver/nvidia/params"
+    local uid=0 gid=0 mode_dec=438 mode_oct key val dst
+    if [ -r "$params" ]; then
+        while IFS=: read -r key val; do
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            case "$key" in
+                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && uid="$val" ;;
+                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && gid="$val" ;;
+                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && mode_dec="$val" ;;
+            esac
+        done < "$params"
+    fi
+    mode_oct=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
+    for dst in "$@"; do
+        [ -e "$dst" ] || continue
+        chmod 0000 "$dst" 2>/dev/null || true
+        chown --no-dereference "${uid}:${gid}" "$dst" 2>/dev/null || true
+        if [ "$(stat -c '%u:%g' "$dst" 2>/dev/null)" = "$((10#$uid)):$((10#$gid))" ]; then
+            chmod "$mode_oct" "$dst" 2>/dev/null || true
+        fi
+    done
+}
+
 restore_module() { # fails when the module could not be loaded again
     local mod="$1"
     case "${mod}" in
@@ -296,10 +323,9 @@ restore_module() { # fails when the module could not be loaded again
         nvidia_modeset)
             insmod "${STOCK_MODESET}" || return 1
             if [ ! -e /dev/nvidia-modeset ]; then
-                mknod -m 0666 /dev/nvidia-modeset c 195 254 || true
-            else
-                chmod 0666 /dev/nvidia-modeset || true
+                mknod -m 0000 /dev/nvidia-modeset c 195 254 || true
             fi
+            apply_devnode_policy /dev/nvidia-modeset || true
             ;;
         nvidia_drm)
             insmod "${STOCK_DRM}" modeset=1 || return 1
@@ -450,33 +476,6 @@ insmod "${RS_KO}" \
     "${DEVFILE_INSMOD_ARGS[@]}"
 
 bind_nvidia_rs
-
-# Apply configured DeviceFileUID/GID/Mode from /proc/driver/nvidia/params (inlined because
-# reload_stage1.sh runs standalone without sourcing bind_dev_nodes.sh's CLI entrypoint).
-apply_devnode_policy() {
-    local params="/proc/driver/nvidia/params"
-    local uid=0 gid=0 mode_dec=438 mode_oct key val dst
-    if [ -r "$params" ]; then
-        while IFS=: read -r key val; do
-            val="${val#"${val%%[![:space:]]*}"}"
-            val="${val%"${val##*[![:space:]]}"}"
-            case "$key" in
-                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && uid="$val" ;;
-                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && gid="$val" ;;
-                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && mode_dec="$val" ;;
-            esac
-        done < "$params"
-    fi
-    mode_oct=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
-    for dst in "$@"; do
-        [ -e "$dst" ] || continue
-        chmod 0000 "$dst" 2>/dev/null || true
-        chown --no-dereference "${uid}:${gid}" "$dst" 2>/dev/null || true
-        if [ "$(stat -c '%u:%g' "$dst" 2>/dev/null)" = "$((10#$uid)):$((10#$gid))" ]; then
-            chmod "$mode_oct" "$dst" 2>/dev/null || true
-        fi
-    done
-}
 
 apply_devnode_policy /dev/nvidiactl /dev/nvidia0
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
