@@ -305,7 +305,7 @@ apply_devnode_policy() {
     fi
     mode_oct=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
     for dst in "$@"; do
-        [ -e "$dst" ] || continue
+        [ -e "$dst" ] && [ ! -L "$dst" ] || continue
         chmod 0000 "$dst" 2>/dev/null || true
         chown --no-dereference "${uid}:${gid}" "$dst" 2>/dev/null || true
         if [ "$(stat -c '%u:%g' "$dst" 2>/dev/null)" = "$((10#$uid)):$((10#$gid))" ]; then
@@ -493,6 +493,9 @@ insmod "${STOCK_DRM}" modeset=1
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
+# Re-apply configured policy after udev settle so any host udev rule cannot widen permissions.
+apply_devnode_policy /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-modeset \
+    /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu[0-9]* /dev/nvidia-rs-uvm /dev/nvidia-rs-modeset
 
 echo "=== 4. Starting ${DM_SERVICE} ==="
 nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"

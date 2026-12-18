@@ -239,17 +239,62 @@ install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
 depmod -a "${KVER}"
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
-cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
+UDEV_DEV_UID=0
+UDEV_DEV_GID=0
+UDEV_DEV_MODE_VAL=438
+if [ -r /proc/driver/nvidia/params ]; then
+    while IFS=: read -r _uk _uv; do
+        _uv="${_uv#"${_uv%%[![:space:]]*}"}"
+        _uv="${_uv%"${_uv##*[![:space:]]}"}"
+        case "$_uk" in
+            DeviceFileUID) [[ "$_uv" =~ ^[0-9]+$ ]] && UDEV_DEV_UID="$((10#$_uv))" ;;
+            DeviceFileGID) [[ "$_uv" =~ ^[0-9]+$ ]] && UDEV_DEV_GID="$((10#$_uv))" ;;
+            DeviceFileMode) [[ "$_uv" =~ ^[0-9]+$ ]] && UDEV_DEV_MODE_VAL="$((10#$_uv))" ;;
+        esac
+    done < /proc/driver/nvidia/params
+else
+    for _mp_conf in /etc/modprobe.d/*.conf; do
+        [ -r "$_mp_conf" ] || continue
+        while read -r _kw _mod _rest; do
+            [ "$_kw" = "options" ] || continue
+            case "$_mod" in nvidia_rs|nvidia) ;; *) continue ;; esac
+            read -r -a _toks <<< "$_rest"
+            for _tok in "${_toks[@]}"; do
+                case "$_tok" in
+                    \#*) break ;;
+                    NVreg_DeviceFileUID=*)
+                        _v="${_tok#*=}"
+                        [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_UID="$((_v))" ;;
+                    NVreg_DeviceFileGID=*)
+                        _v="${_tok#*=}"
+                        [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_GID="$((_v))" ;;
+                    NVreg_DeviceFileMode=*)
+                        _v="${_tok#*=}"
+                        [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_MODE_VAL="$((_v))" ;;
+                esac
+            done
+        done < "$_mp_conf"
+    done
+fi
+UDEV_DEV_MODE=$(printf '%04o' "$(( UDEV_DEV_MODE_VAL & 0666 ))")
+UDEV_DEV_ATTRS="MODE=\"${UDEV_DEV_MODE}\""
+if [ "$UDEV_DEV_UID" -ne 0 ]; then
+    UDEV_DEV_ATTRS="OWNER=\"${UDEV_DEV_UID}\", ${UDEV_DEV_ATTRS}"
+fi
+if [ "$UDEV_DEV_GID" -ne 0 ]; then
+    UDEV_DEV_ATTRS="GROUP=\"${UDEV_DEV_GID}\", ${UDEV_DEV_ATTRS}"
+fi
+cat > /etc/udev/rules.d/72-nvidia-rs.rules <<EOF
 # nvidia_rs desktop device permissions, symlinks, and logind/switcheroo seat tags.
 # Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
-KERNEL=="nvidiactl", MODE="0666"
-KERNEL=="nvidia[0-9]*", MODE="0666"
-KERNEL=="nvidia-modeset", MODE="0666"
-KERNEL=="nvidia-uvm", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
+KERNEL=="nvidiactl", ${UDEV_DEV_ATTRS}
+KERNEL=="nvidia[0-9]*", ${UDEV_DEV_ATTRS}
+KERNEL=="nvidia-modeset", ${UDEV_DEV_ATTRS}
+KERNEL=="nvidia-uvm", ${UDEV_DEV_ATTRS}
+KERNEL=="nvidia-rs-rmapi-ctl", ${UDEV_DEV_ATTRS}
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${UDEV_DEV_ATTRS}
+KERNEL=="nvidia-rs-uvm", ${UDEV_DEV_ATTRS}, SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", ${UDEV_DEV_ATTRS}, SYMLINK+="nvidia-modeset"
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
 SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
@@ -371,7 +416,7 @@ for _mp_conf in /etc/modprobe.d/*.conf; do
             case "$_tok" in
                 \#*) break ;;
                 NVreg_DeviceFileUID=*|NVreg_DeviceFileGID=*|NVreg_DeviceFileMode=*)
-                    if [[ "${_tok#*=}" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
+                    if [[ "${_tok#*=}" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]]; then
                         DEVFILE_INSMOD_ARGS+=("$_tok")
                     fi ;;
             esac
@@ -445,7 +490,7 @@ apply_devnode_policy() {
     fi
     mode_oct=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
     for dst in "$@"; do
-        [ -e "$dst" ] || continue
+        [ -e "$dst" ] && [ ! -L "$dst" ] || continue
         chmod 0000 "$dst" 2>/dev/null || true
         chown --no-dereference "${uid}:${gid}" "$dst" 2>/dev/null || true
         if [ "$(stat -c '%u:%g' "$dst" 2>/dev/null)" = "$((10#$uid)):$((10#$gid))" ]; then
@@ -481,6 +526,9 @@ fi
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
+# Re-apply configured policy after udev settle so any host udev rule cannot widen permissions.
+apply_devnode_policy /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-modeset \
+    /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu[0-9]* /dev/nvidia-rs-uvm /dev/nvidia-rs-modeset
 EOF
 } > /usr/local/sbin/nvidia-rs-boot.sh
 chmod 0755 /usr/local/sbin/nvidia-rs-boot.sh
