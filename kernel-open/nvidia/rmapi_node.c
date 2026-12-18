@@ -1272,6 +1272,7 @@ umode_t nv_rs_device_file_initial_mode(void)
 {
     return (umode_t)nv_rs_devnode_initial_mode(device_file_mode, device_file_uid, device_file_gid);
 }
+EXPORT_SYMBOL_GPL(nv_rs_device_file_initial_mode);
 
 #if defined(NV_RS_CLASS_DEVNODE_CONST_DEV) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
 static char *nv_rs_compat_devnode(const struct device *dev, umode_t *mode)

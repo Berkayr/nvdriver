@@ -407,8 +407,32 @@ if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     exit 1
 fi
 
-# Ensure standard device node permissions and UVM symlink.
-chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
+# Ensure standard device node permissions match /proc/driver/nvidia/params (inlined here because
+# /usr/local/sbin/nvidia-rs-boot.sh runs standalone at early boot without the repo tree).
+apply_devnode_policy() {
+    local params="/proc/driver/nvidia/params"
+    local uid=0 gid=0 mode_dec=438 mode_oct key val dst
+    if [ -r "$params" ]; then
+        while IFS=: read -r key val; do
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            case "$key" in
+                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && uid="$val" ;;
+                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && gid="$val" ;;
+                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && mode_dec="$val" ;;
+            esac
+        done < "$params"
+    fi
+    mode_oct=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
+    for dst in "$@"; do
+        [ -e "$dst" ] || continue
+        chmod 0000 "$dst" 2>/dev/null || true
+        chown --no-dereference "${uid}:${gid}" "$dst" 2>/dev/null || true
+        chmod "$mode_oct" "$dst" 2>/dev/null || true
+    done
+}
+
+apply_devnode_policy /dev/nvidiactl /dev/nvidia0
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
@@ -417,10 +441,9 @@ if [ "$STAGE" = "stage1" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
     insmod "$STOCK_MODESET"
     if [ ! -e /dev/nvidia-modeset ]; then
-        mknod -m 0666 /dev/nvidia-modeset c 195 254
-    else
-        chmod 0666 /dev/nvidia-modeset
+        mknod -m 0000 /dev/nvidia-modeset c 195 254
     fi
+    apply_devnode_policy /dev/nvidia-modeset
     insmod "$STOCK_DRM" modeset=1
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"

@@ -48,7 +48,8 @@
 
 #include "nv_rs_kms_abi.h"
 
-/* Exported by nvidia_rs.ko (modeset_iface_exports.c). */
+/* Exported by nvidia_rs.ko (modeset_iface_exports.c / rmapi_node.c). */
+extern umode_t nv_rs_device_file_initial_mode(void);
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
@@ -11881,14 +11882,12 @@ static struct miscdevice nv_rs_modeset_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name  = "nvidia-rs-modeset",
 	.fops  = &nv_rs_modeset_fops,
-	.mode  = 0666,
 };
 
 static struct miscdevice nv_rs_modeset_compat_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name  = "nvidia-modeset",
 	.fops  = &nv_rs_modeset_fops,
-	.mode  = 0666,
 };
 
 static bool nv_rs_modeset_compat_registered;
@@ -11978,6 +11977,9 @@ static int __init nv_rs_modeset_init(void)
 	nv_rs_modeset_set_callbacks(&nv_rs_ms_rm_callbacks);
 	nv_rs_modeset_register_bar1_revoke(kms_revoke_dyn_bar1);
 
+	umode_t devnode_mode = nv_rs_device_file_initial_mode();
+	nv_rs_modeset_misc.mode = devnode_mode;
+	nv_rs_modeset_compat_misc.mode = devnode_mode;
 	ret = misc_register(&nv_rs_modeset_misc);
 	if (ret) {
 		nv_rs_modeset_register_bar1_revoke(NULL);
