@@ -360,6 +360,25 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
+DEVFILE_INSMOD_ARGS=()
+for _mp_conf in /etc/modprobe.d/*.conf; do
+    [ -r "$_mp_conf" ] || continue
+    while read -r _kw _mod _rest; do
+        [ "$_kw" = "options" ] || continue
+        case "$_mod" in nvidia_rs|nvidia) ;; *) continue ;; esac
+        read -r -a _toks <<< "$_rest"
+        for _tok in "${_toks[@]}"; do
+            case "$_tok" in
+                \#*) break ;;
+                NVreg_DeviceFileUID=*|NVreg_DeviceFileGID=*|NVreg_DeviceFileMode=*)
+                    if [[ "${_tok#*=}" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
+                        DEVFILE_INSMOD_ARGS+=("$_tok")
+                    fi ;;
+            esac
+        done
+    done < "$_mp_conf"
+done
+
 if [ ! -d /sys/module/nvidia_rs ]; then
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
     insmod "${MOD_DIR}/nvidia_rs.ko" \
@@ -367,7 +386,8 @@ if [ ! -d /sys/module/nvidia_rs ]; then
         uvm_sysfs_compat=1 \
         pci_target="${PCI_BDF}" \
         runtime_engines=1 \
-        "${RELEASE_ARGS[@]}"
+        "${RELEASE_ARGS[@]}" \
+        "${DEVFILE_INSMOD_ARGS[@]}"
 else
     check_nvidia_rs_param() {
         local param="$1" expected="$2" pfile="/sys/module/nvidia_rs/parameters/$1" actual
@@ -428,7 +448,9 @@ apply_devnode_policy() {
         [ -e "$dst" ] || continue
         chmod 0000 "$dst" 2>/dev/null || true
         chown --no-dereference "${uid}:${gid}" "$dst" 2>/dev/null || true
-        chmod "$mode_oct" "$dst" 2>/dev/null || true
+        if [ "$(stat -c '%u:%g' "$dst" 2>/dev/null)" = "$((10#$uid)):$((10#$gid))" ]; then
+            chmod "$mode_oct" "$dst" 2>/dev/null || true
+        fi
     done
 }
 

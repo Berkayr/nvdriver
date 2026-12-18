@@ -48,8 +48,7 @@
 
 #include "nv_rs_kms_abi.h"
 
-/* Exported by nvidia_rs.ko (modeset_iface_exports.c / rmapi_node.c). */
-extern umode_t nv_rs_device_file_initial_mode(void);
+/* Exported by nvidia_rs.ko (modeset_iface_exports.c). */
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);

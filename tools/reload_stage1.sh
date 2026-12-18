@@ -407,6 +407,22 @@ if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     fi
 fi
 
+DEVFILE_INSMOD_ARGS=()
+if [ -r /proc/driver/nvidia/params ]; then
+    while IFS=: read -r _df_key _df_val; do
+        _df_val="${_df_val#"${_df_val%%[![:space:]]*}"}"
+        _df_val="${_df_val%"${_df_val##*[![:space:]]}"}"
+        case "$_df_key" in
+            DeviceFileUID)
+                [[ "$_df_val" =~ ^[0-9]+$ ]] && DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileUID=${_df_val}") ;;
+            DeviceFileGID)
+                [[ "$_df_val" =~ ^[0-9]+$ ]] && DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileGID=${_df_val}") ;;
+            DeviceFileMode)
+                [[ "$_df_val" =~ ^[0-9]+$ ]] && DEVFILE_INSMOD_ARGS+=("NVreg_DeviceFileMode=${_df_val}") ;;
+        esac
+    done < /proc/driver/nvidia/params
+fi
+
 if [ -e /sys/module/nvidia_rs ]; then
     if ! rmmod nvidia_rs; then
         rollback_teardown "rmmod nvidia_rs"
@@ -430,7 +446,8 @@ insmod "${RS_KO}" \
     uvm_sysfs_compat=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \
-    "${RELEASE_ARGS[@]}"
+    "${RELEASE_ARGS[@]}" \
+    "${DEVFILE_INSMOD_ARGS[@]}"
 
 bind_nvidia_rs
 
@@ -455,7 +472,9 @@ apply_devnode_policy() {
         [ -e "$dst" ] || continue
         chmod 0000 "$dst" 2>/dev/null || true
         chown --no-dereference "${uid}:${gid}" "$dst" 2>/dev/null || true
-        chmod "$mode_oct" "$dst" 2>/dev/null || true
+        if [ "$(stat -c '%u:%g' "$dst" 2>/dev/null)" = "$((10#$uid)):$((10#$gid))" ]; then
+            chmod "$mode_oct" "$dst" 2>/dev/null || true
+        fi
     done
 }
 

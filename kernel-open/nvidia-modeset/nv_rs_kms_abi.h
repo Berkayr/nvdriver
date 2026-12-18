@@ -315,5 +315,6 @@ struct nv_rs_kms_ops {
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
+umode_t nv_rs_device_file_initial_mode(void);
 
 #endif /* _NV_RS_KMS_ABI_H_ */
