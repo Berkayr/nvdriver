@@ -1003,7 +1003,10 @@ static bool nv_rs_sysfs_nvidia_uvm_linked;
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status = misc_register(&nv_rs_uvm_device);
+    int status;
+
+    nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
+    status = misc_register(&nv_rs_uvm_device);
 
     if (status)
         return status;

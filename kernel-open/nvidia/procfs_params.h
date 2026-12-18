@@ -31,6 +31,9 @@ typedef struct seq_file nv_rs_proc_params_out;
 
 /* nvdriver options with a stock equivalent. */
 struct nv_rs_proc_params_live {
+    u32 device_file_uid;                    /* NVreg_DeviceFileUID -> DeviceFileUID */
+    u32 device_file_gid;                    /* NVreg_DeviceFileGID -> DeviceFileGID */
+    u32 device_file_mode;                   /* NVreg_DeviceFileMode -> DeviceFileMode */
     u32 enable_msi;                         /* NVreg_EnableMSI -> EnableMSI */
     bool unpriv_profiling;                  /* unpriv_profiling -> RmProfilingAdminOnly (inverted) */
     bool nvlink;                            /* nvlink -> NvLinkDisable (inverted) */
@@ -39,8 +42,24 @@ struct nv_rs_proc_params_live {
     const char *registry_dwords_per_device; /* NVreg_RegistryDwordsPerDevice */
 };
 
+/* Initial devtmpfs mode for nvidia_rs character devices before udev rules run (#1955).
+ * miscdevice and class->devnode cannot atomically set a non-root UID/GID at creation;
+ * whenever a non-zero UID or GID is configured, create the node with mode 0000 so no
+ * unprivileged process can open it before udev applies the configured owner/group and
+ * mode. Otherwise apply configured_mode masked to rw bits (default 0666, or 0000 when
+ * NVreg_DeviceFileMode=0 is passed for strict udev-only provisioning). */
+static inline u32 nv_rs_devnode_initial_mode(u32 configured_mode, u32 uid, u32 gid)
+{
+    if (uid != 0u || gid != 0u)
+        return 0u;
+    return configured_mode & 0666u;
+}
+
 enum nv_rs_proc_param_source {
     NV_RS_PROC_PARAM_FIXED,
+    NV_RS_PROC_PARAM_DEVICE_FILE_UID,
+    NV_RS_PROC_PARAM_DEVICE_FILE_GID,
+    NV_RS_PROC_PARAM_DEVICE_FILE_MODE,
     NV_RS_PROC_PARAM_ENABLE_MSI,
     NV_RS_PROC_PARAM_PROFILING_ADMIN_ONLY,
     NV_RS_PROC_PARAM_NVLINK_DISABLE,
@@ -59,9 +78,9 @@ static const struct nv_rs_proc_param nv_rs_proc_params[] = {
     { "ResmanDebugLevel", 0xffffffffu, NV_RS_PROC_PARAM_FIXED },
     { "RmLogonRC", 1, NV_RS_PROC_PARAM_FIXED },
     { "ModifyDeviceFiles", 0, NV_RS_PROC_PARAM_FIXED },
-    { "DeviceFileUID", 0, NV_RS_PROC_PARAM_FIXED },
-    { "DeviceFileGID", 0, NV_RS_PROC_PARAM_FIXED },
-    { "DeviceFileMode", 0666, NV_RS_PROC_PARAM_FIXED },
+    { "DeviceFileUID", 0, NV_RS_PROC_PARAM_DEVICE_FILE_UID },
+    { "DeviceFileGID", 0, NV_RS_PROC_PARAM_DEVICE_FILE_GID },
+    { "DeviceFileMode", 0666, NV_RS_PROC_PARAM_DEVICE_FILE_MODE },
     { "InitializeSystemMemoryAllocations", 1, NV_RS_PROC_PARAM_FIXED },
     { "UsePageAttributeTable", 0xffffffffu, NV_RS_PROC_PARAM_FIXED },
     { "EnableMSI", 1, NV_RS_PROC_PARAM_ENABLE_MSI },
@@ -102,6 +121,12 @@ static inline u32 nv_rs_proc_param_value(const struct nv_rs_proc_param *p,
                                          const struct nv_rs_proc_params_live *live)
 {
     switch (p->source) {
+    case NV_RS_PROC_PARAM_DEVICE_FILE_UID:
+        return live->device_file_uid;
+    case NV_RS_PROC_PARAM_DEVICE_FILE_GID:
+        return live->device_file_gid;
+    case NV_RS_PROC_PARAM_DEVICE_FILE_MODE:
+        return live->device_file_mode & 0666u;
     case NV_RS_PROC_PARAM_ENABLE_MSI:
         return live->enable_msi;
     case NV_RS_PROC_PARAM_PROFILING_ADMIN_ONLY:
