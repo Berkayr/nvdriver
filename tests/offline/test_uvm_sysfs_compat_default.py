@@ -23,8 +23,9 @@ FIXTURE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 
+typedef unsigned short umode_t;
 struct kobject { struct kobject *parent; };
-struct miscdevice { int minor; const char *name; };
+struct miscdevice { int minor; const char *name; umode_t mode; };
 struct module { struct { struct kobject kobj; } mkobj; };
 static struct module fixture_module;
 static struct kobject fixture_parent;
@@ -39,6 +40,7 @@ static int fixture_link_calls;
 static int fixture_misc_register_result;
 
 static int nv_rs_rmapi_owns_standard_nodes(void) { return fixture_owns; }
+static umode_t nv_rs_device_file_initial_mode(void) { return 0666; }
 static int misc_register(struct miscdevice *dev) { (void)dev; return fixture_misc_register_result; }
 static int sysfs_create_link_nowarn(struct kobject *parent, struct kobject *target, const char *name)
 {
