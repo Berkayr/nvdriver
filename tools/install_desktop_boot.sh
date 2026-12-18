@@ -264,6 +264,7 @@ _parse_udev_modprobe_line() {
                 [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && UDEV_DEV_MODE_VAL="$((_v))" ;;
         esac
     done
+    return 0
 }
 for _mp_conf in /etc/modprobe.d/*.conf; do
     [ -r "$_mp_conf" ] || continue
@@ -410,9 +411,11 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-DEVFILE_INSMOD_ARGS=()
+BOOT_DEV_UID=0
+BOOT_DEV_GID=0
+BOOT_DEV_MODE_VAL=438
 _parse_boot_modprobe_line() {
-    local _kw _mod _rest _tok
+    local _kw _mod _rest _tok _v
     read -r _kw _mod _rest <<< "$1"
     [ "$_kw" = "options" ] || return 0
     case "$_mod" in nvidia_rs|nvidia) ;; *) return 0 ;; esac
@@ -420,12 +423,18 @@ _parse_boot_modprobe_line() {
     for _tok in "${_toks[@]}"; do
         case "$_tok" in
             \#*) break ;;
-            NVreg_DeviceFileUID=*|NVreg_DeviceFileGID=*|NVreg_DeviceFileMode=*)
-                if [[ "${_tok#*=}" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]]; then
-                    DEVFILE_INSMOD_ARGS+=("$_tok")
-                fi ;;
+            NVreg_DeviceFileUID=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && BOOT_DEV_UID="$((_v))" ;;
+            NVreg_DeviceFileGID=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && BOOT_DEV_GID="$((_v))" ;;
+            NVreg_DeviceFileMode=*)
+                _v="${_tok#*=}"
+                [[ "$_v" =~ ^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$ ]] && BOOT_DEV_MODE_VAL="$((_v))" ;;
         esac
     done
+    return 0
 }
 for _mp_conf in /etc/modprobe.d/*.conf; do
     [ -r "$_mp_conf" ] || continue
@@ -443,6 +452,12 @@ for _mp_conf in /etc/modprobe.d/*.conf; do
         _parse_boot_modprobe_line "$_line"
     fi
 done
+BOOT_DEV_MODE_MASKED=$(( BOOT_DEV_MODE_VAL & 0666 ))
+DEVFILE_INSMOD_ARGS=(
+    "NVreg_DeviceFileUID=${BOOT_DEV_UID}"
+    "NVreg_DeviceFileGID=${BOOT_DEV_GID}"
+    "NVreg_DeviceFileMode=${BOOT_DEV_MODE_MASKED}"
+)
 
 if [ ! -d /sys/module/nvidia_rs ]; then
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
@@ -482,6 +497,15 @@ else
     for arg in "${RELEASE_ARGS[@]}"; do
         check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
     done
+    # Verify the already-loaded module matches the persistent modprobe.d DeviceFile policy
+    # before triggering udev, so 72-nvidia-rs.rules cannot diverge from the loaded module.
+    check_nvidia_rs_param NVreg_DeviceFileUID "${BOOT_DEV_UID}"
+    check_nvidia_rs_param NVreg_DeviceFileGID "${BOOT_DEV_GID}"
+    _live_mode_raw="$(cat /sys/module/nvidia_rs/parameters/NVreg_DeviceFileMode 2>/dev/null || true)"
+    if ! [[ "$_live_mode_raw" =~ ^[0-9]+$ ]] || [ "$(( 10#$_live_mode_raw & 0666 ))" -ne "${BOOT_DEV_MODE_MASKED}" ]; then
+        echo "nvidia-rs-boot: loaded NVreg_DeviceFileMode='${_live_mode_raw}' does not match expected effective mode '${BOOT_DEV_MODE_MASKED}'" >&2
+        exit 1
+    fi
 fi
 
 if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then

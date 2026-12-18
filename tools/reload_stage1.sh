@@ -490,6 +490,45 @@ fi
 apply_devnode_policy /dev/nvidia-modeset
 insmod "${STOCK_DRM}" modeset=1
 
+# Install a runtime udev rule override matching the live module's DeviceFile policy before
+# triggering udev add events so persistent 72-nvidia-rs.rules cannot transiently widen modes.
+sync_runtime_udev_policy() {
+    local params="/proc/driver/nvidia/params"
+    local uid=0 gid=0 mode_dec=438 mode_oct attrs key val
+    if [ -r "$params" ]; then
+        while IFS=: read -r key val; do
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            case "$key" in
+                DeviceFileUID) [[ "$val" =~ ^[0-9]+$ ]] && uid="$((10#$val))" ;;
+                DeviceFileGID) [[ "$val" =~ ^[0-9]+$ ]] && gid="$((10#$val))" ;;
+                DeviceFileMode) [[ "$val" =~ ^[0-9]+$ ]] && mode_dec="$((10#$val))" ;;
+            esac
+        done < "$params"
+    fi
+    mode_oct=$(printf '%04o' "$(( mode_dec & 0666 ))")
+    attrs="MODE=\"${mode_oct}\""
+    [ "$uid" -eq 0 ] || attrs="OWNER=\"${uid}\", ${attrs}"
+    [ "$gid" -eq 0 ] || attrs="GROUP=\"${gid}\", ${attrs}"
+    mkdir -p /run/udev/rules.d
+    cat > /run/udev/rules.d/72-nvidia-rs.rules <<EOF
+# Runtime override synced by reload_stage1.sh to match /proc/driver/nvidia/params.
+KERNEL=="nvidiactl", ${attrs}
+KERNEL=="nvidia[0-9]*", ${attrs}
+KERNEL=="nvidia-modeset", ${attrs}
+KERNEL=="nvidia-uvm", ${attrs}
+KERNEL=="nvidia-rs-rmapi-ctl", ${attrs}
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${attrs}
+KERNEL=="nvidia-rs-uvm", ${attrs}, SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", ${attrs}, SYMLINK+="nvidia-modeset"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
+EOF
+    udevadm control --reload-rules || true
+}
+
+sync_runtime_udev_policy
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
