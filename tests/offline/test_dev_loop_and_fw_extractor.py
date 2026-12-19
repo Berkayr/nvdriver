@@ -66,7 +66,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         fresh=False, display_status=None, restore_health_status=0,
                         start_timeout=False, settle_status=0, restore_state="live",
                         load_state="loaded", activity=None, stop_status=0, bridges=(),
-                        missing_bridge_ko=False):
+                        missing_bridge_ko=False, flat_bridges=False, bridge_holders=None,
+                        loaded_srcversion=None, rebuilt_srcversion=None, bridge_insmod_fail=""):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -91,9 +92,16 @@ class TestDevLoopScripts(unittest.TestCase):
             for bridge in bridges:
                 (root / "sys/module" / bridge).mkdir(parents=True)
                 sub = "uvm_bridge" if bridge == "nvidia_rs_uvm_bridge" else "modeset_bridge"
+                ko_dir = root if flat_bridges else root / sub
                 if not missing_bridge_ko:
-                    (root / sub).mkdir(exist_ok=True)
-                    (root / sub / f"{bridge}.ko").touch()
+                    ko_dir.mkdir(exist_ok=True)
+                    (ko_dir / f"{bridge}.ko").touch()
+                    if rebuilt_srcversion:
+                        (ko_dir / f"{bridge}.ko.srcversion").write_text(rebuilt_srcversion + "\n")
+                if loaded_srcversion:
+                    (root / "sys/module" / bridge / "srcversion").write_text(loaded_srcversion + "\n")
+                for holder in (bridge_holders or {}).get(bridge, ()):
+                    (root / "sys/module" / bridge / "holders" / holder).mkdir(parents=True)
             (root / "driver.ko").touch()
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
@@ -112,8 +120,11 @@ class TestDevLoopScripts(unittest.TestCase):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
             if display_failure:
                 # Inject a wait result without unloading modules or delaying the test.
+                # Bridges still unload normally, so a display refusal can follow a bridge removal.
                 source = source.replace("SAVED_ALIASES=\n",
-                    'rmmod_wait() { echo "fixture-rmmod:$1" >&2; return "$TEST_DISPLAY_RC"; }\n'
+                    'rmmod_wait() { echo "fixture-rmmod:$1" >&2\n'
+                    '  case "$1" in *_bridge) sudo rmmod "$1"; return 0 ;; esac\n'
+                    '  return "$TEST_DISPLAY_RC"; }\n'
                     'SAVED_ALIASES=\n', 1)
             script = tools / "dev_reload.sh"
             script.write_text(source)
@@ -122,6 +133,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
                 'insmod) printf "%s\\n" "$*"; case "$2" in\n'
                 '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
+                'if [ -n "$TEST_BRIDGE_FAIL" ]; then case "$2" in */"$TEST_BRIDGE_FAIL.ko") exit 1 ;; esac; fi\n'
+                'case "$2" in *_bridge.ko) exit 0 ;; esac\n'
                 '[ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
                 'mkdir -p "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
                 'bash) case "$3" in\n'
@@ -149,6 +162,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
                 'exec "$@"\n',
                 "ls": "exit 0\n",
+                # srcversion of a fixture module lives in a sidecar file; -n finds no installed copy.
+                "modinfo": '[ "$1" = -F ] && [ "$2" = srcversion ] || exit 1\n'
+                'cat "$3.srcversion" 2>/dev/null || exit 1\n',
             }
             for name, body in commands.items():
                 command = bin_dir / name
@@ -167,7 +183,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_RESTORE_STATE=restore_state, TEST_LOAD_STATE=load_state,
                        TEST_ACTIVITY=activity or ("active" if persisted else "inactive"),
                        TEST_STOP_STATUS=str(stop_status),
-                       TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
+                       TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
+                       TEST_BRIDGE_FAIL=bridge_insmod_fail)
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
@@ -197,6 +214,58 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(insmod, ["driver.ko", "./uvm_bridge/nvidia_rs_uvm_bridge.ko",
                                   "./modeset_bridge/nvidia_rs_modeset_bridge.ko"])
         self.assertIn("health:post", calls)
+
+    def test_dev_reload_finds_bridges_in_flat_install_directory(self):
+        # install.sh copies the bridges next to the core, not into per-bridge subdirectories.
+        bridges = ("nvidia_rs_uvm_bridge", "nvidia_rs_modeset_bridge")
+        proc, calls = self.exercise_reload(bridges=bridges, flat_bridges=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:insmod")]
+        self.assertEqual([line.split()[1] for line in sudo],
+                         ["driver.ko", "./nvidia_rs_uvm_bridge.ko", "./nvidia_rs_modeset_bridge.ko"])
+        self.assertIn("health:post", calls)
+
+    def test_dev_reload_refuses_bridge_with_stacked_module(self):
+        proc, calls = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",),
+                                           bridge_holders={"nvidia_rs_uvm_bridge": ("nvidia_uvm",)})
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("nvidia_rs_uvm_bridge is in use by: nvidia_uvm", proc.stdout)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+            self.assertNotIn(action, proc.stdout + proc.stderr)
+        self.assertNotIn("service:", calls)
+
+    def test_display_refusal_restores_removed_bridges_from_loaded_build(self):
+        bridges = ("nvidia_rs_uvm_bridge", "nvidia_rs_modeset_bridge")
+        proc, _ = self.exercise_reload(bridges=bridges, display_failure=("nvidia_rs_drm", 1),
+                                       loaded_srcversion="OLD", rebuilt_srcversion="OLD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:")]
+        self.assertEqual([line.split()[1] for line in sudo if line.startswith("sudo:rmmod")],
+                         list(bridges))
+        self.assertEqual([line.split()[1] for line in sudo if line.startswith("sudo:insmod")],
+                         ["./uvm_bridge/nvidia_rs_uvm_bridge.ko",
+                          "./modeset_bridge/nvidia_rs_modeset_bridge.ko"])
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+
+    def test_display_refusal_does_not_load_a_rebuilt_bridge_into_the_old_core(self):
+        proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",),
+                                       display_failure=("nvidia_rs_modeset", 1),
+                                       loaded_srcversion="OLD", rebuilt_srcversion="NEW")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertNotIn("sudo:insmod", proc.stderr)
+        self.assertIn("nvidia_rs_uvm_bridge was unloaded and no module file matches", proc.stderr)
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+
+    def test_bridge_load_failure_still_restores_display_and_aliases(self):
+        proc, calls = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=0,
+                                           bridge_insmod_fail="nvidia_rs_uvm_bridge")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        insmod = [line.split()[1] for line in proc.stderr.splitlines() if line.startswith("sudo:insmod")]
+        self.assertEqual(insmod, ["driver.ko", "./uvm_bridge/nvidia_rs_uvm_bridge.ko",
+                                  "./nvidia_rs_modeset.ko"])
+        self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+        self.assertIn("reloaded without: nvidia_rs_uvm_bridge", proc.stderr)
+        self.assertNotIn("health:post", calls)
 
     def test_dev_reload_refuses_loaded_bridge_without_rebuilt_module(self):
         proc, calls = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), missing_bridge_ko=True)
