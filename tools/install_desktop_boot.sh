@@ -324,11 +324,19 @@ if [ -d /sys/module/nvidia_rs ] && [ -r /proc/driver/nvidia/params ]; then
         esac
     done < /proc/driver/nvidia/params
     _LIVE_DEV_MODE=$(printf '%04o' "$(( _LIVE_DEV_MODE_VAL & 0666 ))")
-    if [ "$_LIVE_DEV_UID" -ne "$UDEV_DEV_UID" ] || [ "$_LIVE_DEV_GID" -ne "$UDEV_DEV_GID" ] || [ "$_LIVE_DEV_MODE" != "$UDEV_DEV_MODE" ]; then
+    # Only install a runtime override when the live module enforces a non-zero UID/GID or a
+    # strictly tighter mode than persistent 72-nvidia-rs.rules (never install a broader runtime
+    # override such as 0666 over a stricter persistent rule). Direct manual insmod with a
+    # different NVreg_DeviceFile* policy is unsupported while 73-nvidia-rs-runtime.rules exists;
+    # remove it, use tools/reload_stage1.sh, or reboot.
+    _LIVE_HAS_EXTRA_BITS=$(( (_LIVE_DEV_MODE_VAL & ~UDEV_DEV_MODE_VAL) & 0666 ))
+    if [ "$_LIVE_HAS_EXTRA_BITS" -eq 0 ] && { [ "$_LIVE_DEV_UID" -ne "$UDEV_DEV_UID" ] || [ "$_LIVE_DEV_GID" -ne "$UDEV_DEV_GID" ] || [ "$_LIVE_DEV_MODE" != "$UDEV_DEV_MODE" ]; }; then
         _LIVE_ATTRS="OWNER=\"${_LIVE_DEV_UID}\", GROUP=\"${_LIVE_DEV_GID}\", MODE=\"${_LIVE_DEV_MODE}\""
         mkdir -p /run/udev/rules.d
         cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<EOF
 # Runtime override kept by install_desktop_boot.sh to preserve the live module policy until reboot.
+# Direct manual insmod with a different NVreg_DeviceFile* policy is unsupported while this file
+# exists; remove it, use tools/reload_stage1.sh, or reboot.
 KERNEL=="nvidiactl", ${_LIVE_ATTRS}
 KERNEL=="nvidia[0-9]*", ${_LIVE_ATTRS}
 KERNEL=="nvidia-modeset", ${_LIVE_ATTRS}
@@ -338,6 +346,7 @@ KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${_LIVE_ATTRS}
 KERNEL=="nvidia-rs-uvm", ${_LIVE_ATTRS}, SYMLINK+="nvidia-uvm"
 KERNEL=="nvidia-rs-modeset", ${_LIVE_ATTRS}, SYMLINK+="nvidia-modeset"
 EOF
+        echo "Note: kept /run/udev/rules.d/73-nvidia-rs-runtime.rules for the currently loaded policy (${_LIVE_ATTRS}); direct manual insmod with another policy requires removing it or using tools/reload_stage1.sh."
     else
         rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
     fi
@@ -498,6 +507,11 @@ DEVFILE_INSMOD_ARGS=(
 )
 
 if [ ! -d /sys/module/nvidia_rs ]; then
+    # Drop any stale runtime override from an earlier manual reload before loading fresh module.
+    if [ -e /run/udev/rules.d/73-nvidia-rs-runtime.rules ]; then
+        rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
+        udevadm control --reload-rules || true
+    fi
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
     insmod "${MOD_DIR}/nvidia_rs.ko" \
         compat_chardev_major=1 \
