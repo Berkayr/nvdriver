@@ -306,7 +306,44 @@ SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TA
 SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
 EOF
 chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
-rm -f /run/udev/rules.d/72-nvidia-rs.rules /run/udev/rules.d/73-nvidia-rs-runtime.rules
+rm -f /run/udev/rules.d/72-nvidia-rs.rules
+# If nvidia_rs is currently loaded with a live policy that differs from /etc/modprobe.d,
+# keep a runtime-only /run/udev/rules.d/73-nvidia-rs-runtime.rules override for this boot
+# so persistent 72-nvidia-rs.rules cannot widen the loaded module's permissions before reboot.
+_LIVE_DEV_UID=0
+_LIVE_DEV_GID=0
+_LIVE_DEV_MODE_VAL=438
+if [ -d /sys/module/nvidia_rs ] && [ -r /proc/driver/nvidia/params ]; then
+    while IFS=: read -r _lk _lv; do
+        _lv="${_lv#"${_lv%%[![:space:]]*}"}"
+        _lv="${_lv%"${_lv##*[![:space:]]}"}"
+        case "$_lk" in
+            DeviceFileUID) [[ "$_lv" =~ ^[0-9]+$ ]] && _LIVE_DEV_UID="$((10#$_lv))" ;;
+            DeviceFileGID) [[ "$_lv" =~ ^[0-9]+$ ]] && _LIVE_DEV_GID="$((10#$_lv))" ;;
+            DeviceFileMode) [[ "$_lv" =~ ^[0-9]+$ ]] && _LIVE_DEV_MODE_VAL="$((10#$_lv))" ;;
+        esac
+    done < /proc/driver/nvidia/params
+    _LIVE_DEV_MODE=$(printf '%04o' "$(( _LIVE_DEV_MODE_VAL & 0666 ))")
+    if [ "$_LIVE_DEV_UID" -ne "$UDEV_DEV_UID" ] || [ "$_LIVE_DEV_GID" -ne "$UDEV_DEV_GID" ] || [ "$_LIVE_DEV_MODE" != "$UDEV_DEV_MODE" ]; then
+        _LIVE_ATTRS="OWNER=\"${_LIVE_DEV_UID}\", GROUP=\"${_LIVE_DEV_GID}\", MODE=\"${_LIVE_DEV_MODE}\""
+        mkdir -p /run/udev/rules.d
+        cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<EOF
+# Runtime override kept by install_desktop_boot.sh to preserve the live module policy until reboot.
+KERNEL=="nvidiactl", ${_LIVE_ATTRS}
+KERNEL=="nvidia[0-9]*", ${_LIVE_ATTRS}
+KERNEL=="nvidia-modeset", ${_LIVE_ATTRS}
+KERNEL=="nvidia-uvm", ${_LIVE_ATTRS}
+KERNEL=="nvidia-rs-rmapi-ctl", ${_LIVE_ATTRS}
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${_LIVE_ATTRS}
+KERNEL=="nvidia-rs-uvm", ${_LIVE_ATTRS}, SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", ${_LIVE_ATTRS}, SYMLINK+="nvidia-modeset"
+EOF
+    else
+        rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
+    fi
+else
+    rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
+fi
 udevadm control --reload-rules
 
 echo "=== 4. Installing early boot loader (/usr/local/sbin/nvidia-rs-boot.sh, started by ${INIT_SYSTEM}) ==="

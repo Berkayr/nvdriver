@@ -373,8 +373,12 @@ wait_nvidia_rs_unloadable() {
 rollback_teardown() {
     local reason="$1"
     echo "error: teardown failed (${reason}); restoring removed modules..." >&2
-    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && ! bind_nvidia_rs; then
-        exit 1
+    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then
+        if ! bind_nvidia_rs; then
+            exit 1
+        fi
+        apply_devnode_policy /dev/nvidiactl /dev/nvidia[0-9]* \
+            /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu[0-9]* || true
     fi
     local i failed=0
     for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
@@ -413,26 +417,6 @@ if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
         N|n|0) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=0") ;;
     esac
 fi
-echo "=== 2. Unloading Stage 1/2 modules ==="
-for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
-    if lsmod | awk '{print $1}' | grep -qx "${mod}"; then
-        if ! rmmod "${mod}"; then
-            rollback_teardown "rmmod ${mod}"
-        fi
-        REMOVED_MODS+=("${mod}")
-    fi
-done
-
-if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-    if ! echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind; then
-        rollback_teardown "unbind ${PCI_BDF}"
-    fi
-    UNBOUND_NVIDIA_RS=1
-    if ! wait_nvidia_rs_unloadable; then
-        rollback_teardown "nvidia_rs still pinned after 60 seconds"
-    fi
-fi
-
 SAVED_DEV_UID=0
 SAVED_DEV_GID=0
 SAVED_DEV_MODE_DEC=438
@@ -467,7 +451,7 @@ sync_runtime_udev_policy() {
     attrs="OWNER=\"${uid}\", GROUP=\"${gid}\", MODE=\"${mode_oct}\""
     mkdir -p /run/udev/rules.d
     # Lexicographically higher than /etc/udev/rules.d/72-nvidia-rs.rules so udev applies the
-    # saved reload policy to early add events emitted when insmod registers the device nodes.
+    # saved reload policy to early add events emitted on rollback rebind or replacement insmod.
     cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<EOF
 # Runtime override synced by reload_stage1.sh to match the saved DeviceFile policy.
 KERNEL=="nvidiactl", ${attrs}
@@ -481,6 +465,30 @@ KERNEL=="nvidia-rs-modeset", ${attrs}, SYMLINK+="nvidia-modeset"
 EOF
     udevadm control --reload-rules || true
 }
+
+# Install the runtime udev override before teardown/unbind so rollback rebinds and replacement
+# insmod device add events both preserve the saved policy without transient widening.
+sync_runtime_udev_policy "${SAVED_DEV_UID}" "${SAVED_DEV_GID}" "${SAVED_DEV_MODE_DEC}"
+
+echo "=== 2. Unloading Stage 1/2 modules ==="
+for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
+    if lsmod | awk '{print $1}' | grep -qx "${mod}"; then
+        if ! rmmod "${mod}"; then
+            rollback_teardown "rmmod ${mod}"
+        fi
+        REMOVED_MODS+=("${mod}")
+    fi
+done
+
+if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
+    if ! echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind; then
+        rollback_teardown "unbind ${PCI_BDF}"
+    fi
+    UNBOUND_NVIDIA_RS=1
+    if ! wait_nvidia_rs_unloadable; then
+        rollback_teardown "nvidia_rs still pinned after 60 seconds"
+    fi
+fi
 
 if [ -e /sys/module/nvidia_rs ]; then
     if ! rmmod nvidia_rs; then
@@ -497,9 +505,6 @@ MASK
 
 modprobe drm_ttm_helper || true
 modprobe video || true
-
-# Install the runtime udev override before insmod so early device add events cannot widen modes.
-sync_runtime_udev_policy "${SAVED_DEV_UID}" "${SAVED_DEV_GID}" "${SAVED_DEV_MODE_DEC}"
 
 # uvm_sysfs_compat: libcuda checks /sys/module/nvidia_uvm/initstate before it opens /dev/nvidia-uvm and otherwise
 # asks nvidia-modprobe -u for the stock module (masked above): without it cuInit fails with 999
