@@ -463,7 +463,9 @@ KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${attrs}
 KERNEL=="nvidia-rs-uvm", ${attrs}, SYMLINK+="nvidia-uvm"
 KERNEL=="nvidia-rs-modeset", ${attrs}, SYMLINK+="nvidia-modeset"
 EOF
-    udevadm control --reload-rules || true
+    if [ -S /run/udev/control ]; then
+        udevadm control --reload-rules
+    fi
 }
 
 # Install the runtime udev override before teardown/unbind so rollback rebinds and replacement

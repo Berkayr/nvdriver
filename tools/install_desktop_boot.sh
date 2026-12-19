@@ -500,18 +500,33 @@ for _mp_conf in /etc/modprobe.d/*.conf; do
     fi
 done
 BOOT_DEV_MODE_MASKED=$(( BOOT_DEV_MODE_VAL & 0666 ))
+BOOT_DEV_MODE_OCT=$(printf '%04o' "${BOOT_DEV_MODE_MASKED}")
 DEVFILE_INSMOD_ARGS=(
     "NVreg_DeviceFileUID=${BOOT_DEV_UID}"
     "NVreg_DeviceFileGID=${BOOT_DEV_GID}"
     "NVreg_DeviceFileMode=${BOOT_DEV_MODE_MASKED}"
 )
 
+# Sync runtime udev rules with the current boot-time /etc/modprobe.d policy before loading
+# nvidia_rs or triggering udev so a stale install-time 72-nvidia-rs.rules cannot widen modes.
+_BOOT_UDEV_ATTRS="OWNER=\"${BOOT_DEV_UID}\", GROUP=\"${BOOT_DEV_GID}\", MODE=\"${BOOT_DEV_MODE_OCT}\""
+mkdir -p /run/udev/rules.d
+cat > /run/udev/rules.d/73-nvidia-rs-runtime.rules <<UDEV_EOF
+# Runtime override synced by nvidia-rs-boot.sh from current /etc/modprobe.d policy.
+KERNEL=="nvidiactl", ${_BOOT_UDEV_ATTRS}
+KERNEL=="nvidia[0-9]*", ${_BOOT_UDEV_ATTRS}
+KERNEL=="nvidia-modeset", ${_BOOT_UDEV_ATTRS}
+KERNEL=="nvidia-uvm", ${_BOOT_UDEV_ATTRS}
+KERNEL=="nvidia-rs-rmapi-ctl", ${_BOOT_UDEV_ATTRS}
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", ${_BOOT_UDEV_ATTRS}
+KERNEL=="nvidia-rs-uvm", ${_BOOT_UDEV_ATTRS}, SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", ${_BOOT_UDEV_ATTRS}, SYMLINK+="nvidia-modeset"
+UDEV_EOF
+if [ -S /run/udev/control ]; then
+    udevadm control --reload-rules
+fi
+
 if [ ! -d /sys/module/nvidia_rs ]; then
-    # Drop any stale runtime override from an earlier manual reload before loading fresh module.
-    if [ -e /run/udev/rules.d/73-nvidia-rs-runtime.rules ]; then
-        rm -f /run/udev/rules.d/73-nvidia-rs-runtime.rules
-        udevadm control --reload-rules || true
-    fi
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
     insmod "${MOD_DIR}/nvidia_rs.ko" \
         compat_chardev_major=1 \
