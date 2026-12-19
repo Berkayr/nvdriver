@@ -4792,6 +4792,19 @@ impl Ga10xGpu {
     fn bump_laptop_tgp_apply_retry(&mut self, fresh: bool) -> LaptopTgpSyncOutcome {
         self.laptop_tgp_apply_retries = self.laptop_tgp_apply_retries.saturating_add(1);
         if self.laptop_tgp_apply_retries >= LAPTOP_TGP_APPLY_RETRY_MAX {
+            if self.laptop_tgp_apply_retries == LAPTOP_TGP_APPLY_RETRY_MAX {
+                // Log each time the retry count runs out, so an abandoned override shows in dmesg.
+                // A successful apply or restore resets the count and can lead to another note.
+                ga10x_gsp::note(
+                    self.pci,
+                    b"laptop TGP override not confirmed, retry budget exhausted (attempts, last_status, policy_idx)\0",
+                    u64::from(self.laptop_tgp_apply_retries),
+                    u64::from(self.laptop_tgp_last_status),
+                    self.effective_laptop_tgp_policy_idx()
+                        .map_or(u64::from(u8::MAX), u64::from),
+                    0,
+                );
+            }
             LaptopTgpSyncOutcome::Settled
         } else if fresh {
             LaptopTgpSyncOutcome::RetryApplyFresh
