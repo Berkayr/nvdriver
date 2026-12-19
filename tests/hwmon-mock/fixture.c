@@ -792,7 +792,7 @@ static void test_hotspot_and_vram_temp_channels(void)
     long v = 0;
     struct nv_rs_hwmon_sample m;
 
-    CHECK(sizeof(struct nv_rs_hwmon_sample) == 64, "nv_rs_hwmon_sample is 64 bytes");
+    CHECK(sizeof(struct nv_rs_hwmon_sample) == 120, "nv_rs_hwmon_sample is 120 bytes");
     CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_input, 1) == 0444,
           "temp2_input is visible");
     CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_temp, hwmon_temp_label, 1) == 0444,
