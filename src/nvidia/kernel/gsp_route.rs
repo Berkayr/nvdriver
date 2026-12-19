@@ -3305,13 +3305,17 @@ pub(crate) fn pre(
             if let Some((mask, idx)) = ht::parse_volt_rails_info(params) {
                 g.record_hwmon_volt_rail(mask, idx);
             }
+        } else if cmd == ht::CMD_PMGR_PWR_MONITOR_GET_INFO {
+            let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(params);
+            g.record_hwmon_pwr_rails(rails);
         }
         let mut sample = ht::HwmonSample::default();
-        if ht::mirror_control_reply_with_channels(
+        if ht::mirror_control_reply_with_rails(
             cmd,
             params,
             g.hwmon_therm_map(),
             g.primary_hwmon_volt_rail(),
+            g.hwmon_pwr_rails_for_mirror(),
             &mut sample,
         ) {
             #[cfg(not(test))]

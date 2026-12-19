@@ -55,6 +55,22 @@ unsafe extern "C" {
     fn nv_rs_gpc_clk_offset_mhz() -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_mem_clk_offset_mhz() -> i32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_hwmon_12vhpwr_pins() -> u32;
+}
+
+#[inline]
+fn hwmon_12vhpwr_pins_mode() -> u32 {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: `nv_rs_hwmon_12vhpwr_pins` reads an immutable module parameter (`0444`) and
+        // takes no pointers.
+        unsafe { nv_rs_hwmon_12vhpwr_pins() }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        0
+    }
 }
 
 #[inline]
@@ -331,6 +347,15 @@ pub(crate) struct Ga10xGpu {
     hwmon_temp_crit_mc: i32,
     hwmon_volt_rail_mask: u32,
     hwmon_volt_rail_idx: u8,
+    hwmon_pwr_rails: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
+    hwmon_i2c_state: u8,
+    hwmon_i2c_port: u8,
+    hwmon_i2c_addr_7bit: u8,
+    hwmon_i2c_reg_base: u8,
+    hwmon_i2c_handle: u32,
+    pci_device_id: u16,
+    pci_subsys_vendor: u16,
+    pci_subsys_device: u16,
     /// Power monitor channel mask (`0x2080_a612` `+0x008`) and TGP policy index (`0x2080_a618` `+0x028`).
     pub pwr_channel_mask: u32,
     pub pwr_tgp_policy_idx: u8,
@@ -1126,8 +1151,20 @@ impl Ga10xGpu {
     fn scratch_control_status(
         &mut self,
         client: u32,
-        subdev: u32,
+        object: u32,
         cmd: u32,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<&[u8], SubdevCtrlErr> {
+        self.scratch_control_status_with_flags(client, object, cmd, 0, len, fill)
+    }
+
+    fn scratch_control_status_with_flags(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        flags: u32,
         len: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<&[u8], SubdevCtrlErr> {
@@ -1136,13 +1173,15 @@ impl Ga10xGpu {
             .scratch(h + len)
             .map_err(|_| SubdevCtrlErr::Transport)?;
         fw::wr32(b, 0, client).map_err(|_| SubdevCtrlErr::Transport)?;
-        fw::wr32(b, 4, subdev).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 4, object).map_err(|_| SubdevCtrlErr::Transport)?;
         fw::wr32(b, 8, cmd).map_err(|_| SubdevCtrlErr::Transport)?;
         fw::wr32(b, 16, len as u32).map_err(|_| SubdevCtrlErr::Transport)?;
+        fw::wr32(b, 20, flags).map_err(|_| SubdevCtrlErr::Transport)?;
         fill(&mut b[h..h + len]);
         let (res, n) = self
             .rpc_scratch(function::GSP_RM_CONTROL, h + len)
             .map_err(|_| SubdevCtrlErr::Transport)?;
+        // SAFETY: `self.scratch` points to `SCRATCH_BYTES` readable bytes for `self`'s lifetime.
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res
@@ -1329,7 +1368,10 @@ impl Ga10xGpu {
                 |_| {},
             ) {
                 Ok(rsp) => {
-                    if let Some(mask) = ht::parse_pwr_monitor_info(rsp) {
+                    let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(rsp);
+                    let mask = ht::parse_pwr_monitor_info(rsp);
+                    self.hwmon_pwr_rails = rails;
+                    if let Some(mask) = mask {
                         self.hwmon_pwr_mask = mask;
                         self.hwmon_disc.pwr_mon_state = ht::PROBE_READY;
                     } else {
@@ -1526,6 +1568,207 @@ impl Ga10xGpu {
             .then_some(self.hwmon_volt_rail_idx)
     }
 
+    /// Records PMGR electrical rail channel indices discovered from `0x2080_a612`.
+    pub(crate) fn record_hwmon_pwr_rails(
+        &mut self,
+        map: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
+    ) {
+        if !map.is_empty() {
+            self.hwmon_pwr_rails = map;
+        }
+    }
+
+    /// Returns PMGR multi-rail channels eligible for zero-extra-RPC NVML mirroring.
+    /// Returns `None` when `hwmon_12vhpwr_pins == 0` or when a dedicated 12V-2x6 I2C monitor is
+    /// active or still probing (preventing PMGR rail mirrors from clobbering 12V-2x6 pin labels).
+    pub(crate) fn hwmon_pwr_rails_for_mirror(
+        &self,
+    ) -> Option<&nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap> {
+        use nv_rs_core::gpu::hwmon_12vhpwr as p12;
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+
+        let mode = hwmon_12vhpwr_pins_mode();
+        if mode == 0 || self.hwmon_pwr_rails.is_empty() {
+            return None;
+        }
+        if self.hwmon_i2c_state == ht::PROBE_READY {
+            return None;
+        }
+        let board_eligible = mode == 2
+            || p12::lookup_12vhpwr_board(
+                self.pci_device_id,
+                self.pci_subsys_vendor,
+                self.pci_subsys_device,
+            )
+            .is_some();
+        if board_eligible && self.hwmon_i2c_state == ht::PROBE_PENDING {
+            return None;
+        }
+        Some(&self.hwmon_pwr_rails)
+    }
+
+    /// Lazily allocates `NV40_I2C` (`0x402c`) under the internal subdevice and probes for an
+    /// `IT8915FN` 6-pin 12V-2x6 monitor strictly through GSP-RM's FINN-serialized `0x402c_0105`
+    /// (`I2C_BUFFER_RW`) control. Returns `false` only on GSP transport failure.
+    #[inline(never)]
+    fn probe_hwmon_12vhpwr_i2c(&mut self, mode: u32) -> bool {
+        use nv_rs_core::gpu::hwmon_12vhpwr as p12;
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        const HWMON_I2C_HANDLE: u32 = 0x5c00_402c;
+
+        if self.hwmon_i2c_state != ht::PROBE_PENDING {
+            return true;
+        }
+        let profile = if mode == 2 {
+            p12::PinBoardProfile {
+                i2c_addr_7bit: p12::IT8915FN_I2C_ADDR_7BIT,
+                reg_base: p12::IT8915FN_REG_BASE,
+            }
+        } else if let Some(p) = p12::lookup_12vhpwr_board(
+            self.pci_device_id,
+            self.pci_subsys_vendor,
+            self.pci_subsys_device,
+        ) {
+            p
+        } else {
+            self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+            return true;
+        };
+
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        if client == 0 || subdev == 0 {
+            return true;
+        }
+        if self.hwmon_i2c_handle == 0 {
+            match self.rm_alloc(client, subdev, HWMON_I2C_HANDLE, p12::CLASS_NV40_I2C, &mut []) {
+                Ok(0) => self.hwmon_i2c_handle = HWMON_I2C_HANDLE,
+                Ok(st) if ht::is_permanent_unsupported_rm_status(st) => {
+                    self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+                    return true;
+                }
+                Ok(_) => return true,
+                Err(_) => return false,
+            }
+        }
+        let handle = self.hwmon_i2c_handle;
+        let port_mask = match self.scratch_control_status(
+            client,
+            handle,
+            p12::CMD_I2C_GET_PORT_INFO,
+            p12::LEN_I2C_GET_PORT_INFO,
+            |_| {},
+        ) {
+            Ok(rsp) => p12::parse_i2c_usable_port_mask(rsp),
+            Err(SubdevCtrlErr::RmPermanent) => {
+                let _ = self.rm_free(client, subdev, handle);
+                self.hwmon_i2c_handle = 0;
+                self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+                return true;
+            }
+            Err(SubdevCtrlErr::RmTransient) => return true,
+            Err(SubdevCtrlErr::Transport) => return false,
+        };
+
+        let mut raw24 = [0u8; p12::IT8915FN_DATA_LEN];
+        let mut port = 0u8;
+        while port < 16 {
+            if (port_mask & (1u16 << port)) != 0 {
+                match self.scratch_control_status_with_flags(
+                    client,
+                    handle,
+                    p12::CMD_I2C_TRANSACTION,
+                    p12::RM_CONTROL_FLAG_SERIALIZED,
+                    p12::FINN_I2C_BUFFER_24_BYTES,
+                    |buf| {
+                        let _ = p12::encode_i2c_buffer_read_finn(
+                            port,
+                            profile.i2c_addr_7bit,
+                            profile.reg_base,
+                            p12::IT8915FN_DATA_LEN,
+                            buf,
+                        );
+                    },
+                ) {
+                    Ok(rsp) => {
+                        if p12::decode_i2c_buffer_read_finn(rsp, &mut raw24)
+                            == Some(p12::IT8915FN_DATA_LEN)
+                            && p12::decode_it8915fn_pins(&raw24).is_some()
+                        {
+                            self.hwmon_i2c_port = port;
+                            self.hwmon_i2c_addr_7bit = profile.i2c_addr_7bit;
+                            self.hwmon_i2c_reg_base = profile.reg_base;
+                            self.hwmon_i2c_state = ht::PROBE_READY;
+                            ga10x_gsp::note(
+                                self.pci,
+                                b"hwmon 12VHPWR I2C monitor bound (port, addr7, reg, mode)\0",
+                                u64::from(port),
+                                u64::from(profile.i2c_addr_7bit),
+                                u64::from(profile.reg_base),
+                                u64::from(mode),
+                            );
+                            return true;
+                        }
+                    }
+                    Err(SubdevCtrlErr::Transport) => return false,
+                    Err(_) => {}
+                }
+            }
+            port += 1;
+        }
+        let _ = self.rm_free(client, subdev, handle);
+        self.hwmon_i2c_handle = 0;
+        self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+        true
+    }
+
+    /// Reads 6-pin 12V-2x6 telemetry from the discovered `NV40_I2C` port in one GSP-RM RPC.
+    /// Returns `Err(())` only on GSP transport failure.
+    #[inline(never)]
+    fn poll_hwmon_12vhpwr_i2c(
+        &mut self,
+    ) -> Result<Option<nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot>, ()> {
+        use nv_rs_core::gpu::hwmon_12vhpwr as p12;
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+
+        if self.hwmon_i2c_state != ht::PROBE_READY || self.hwmon_i2c_handle == 0 {
+            return Ok(None);
+        }
+        let (client, handle) = (self.mem.info.client, self.hwmon_i2c_handle);
+        let (port, addr7, reg) = (
+            self.hwmon_i2c_port,
+            self.hwmon_i2c_addr_7bit,
+            self.hwmon_i2c_reg_base,
+        );
+        let mut raw24 = [0u8; p12::IT8915FN_DATA_LEN];
+        match self.scratch_control_status_with_flags(
+            client,
+            handle,
+            p12::CMD_I2C_TRANSACTION,
+            p12::RM_CONTROL_FLAG_SERIALIZED,
+            p12::FINN_I2C_BUFFER_24_BYTES,
+            |buf| {
+                let _ = p12::encode_i2c_buffer_read_finn(
+                    port,
+                    addr7,
+                    reg,
+                    p12::IT8915FN_DATA_LEN,
+                    buf,
+                );
+            },
+        ) {
+            Ok(rsp) => {
+                if p12::decode_i2c_buffer_read_finn(rsp, &mut raw24) == Some(p12::IT8915FN_DATA_LEN)
+                {
+                    Ok(p12::decode_it8915fn_pins(&raw24))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(SubdevCtrlErr::Transport) => Err(()),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
     /// Stops the batch immediately if any RPC hits a GSP transport timeout so already-decoded
     /// fields are still published without serializing further 10-second timeouts under the RM lock.
@@ -1571,8 +1814,11 @@ impl Ga10xGpu {
                 Err(_) => {}
             }
         }
+        let pin_mode = hwmon_12vhpwr_pins_mode();
+        let mut pmgr_pin_snap = nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot::default();
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY && self.hwmon_pwr_mask != 0 {
             let mask = self.hwmon_pwr_mask;
+            let pwr_rails = self.hwmon_pwr_rails;
             match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
                 ht::LEN_PMGR_PWR_MONITOR_GET_STATUS,
@@ -1584,6 +1830,13 @@ impl Ga10xGpu {
                     if let Some(uw) = ht::decode_pwr_monitor_status(rsp) {
                         s.power_uw = uw;
                         s.valid_mask |= ht::VALID_POWER;
+                    }
+                    if pin_mode != 0 && !pwr_rails.is_empty() {
+                        pmgr_pin_snap =
+                            nv_rs_core::gpu::hwmon_12vhpwr::decode_pwr_monitor_rail_status(
+                                rsp,
+                                &pwr_rails,
+                            );
                     }
                 }
                 Err(SubdevCtrlErr::Transport) => return s,
@@ -1683,6 +1936,23 @@ impl Ga10xGpu {
                 }
                 Err(SubdevCtrlErr::Transport) => return s,
                 Err(_) => {}
+            }
+        }
+        if pin_mode != 0 {
+            if self.hwmon_i2c_state == ht::PROBE_PENDING && !self.probe_hwmon_12vhpwr_i2c(pin_mode)
+            {
+                return s;
+            }
+            if self.hwmon_i2c_state == ht::PROBE_READY {
+                match self.poll_hwmon_12vhpwr_i2c() {
+                    Ok(Some(snap)) => {
+                        let _ = s.apply_pin_telemetry(&snap);
+                    }
+                    Ok(None) => {}
+                    Err(()) => return s,
+                }
+            } else if pmgr_pin_snap.valid_mask != 0 {
+                let _ = s.apply_pin_telemetry(&pmgr_pin_snap);
             }
         }
         s
@@ -2159,6 +2429,9 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
+        self.pci_device_id = pci.device;
+        self.pci_subsys_vendor = pci.subsystem_vendor;
+        self.pci_subsys_device = pci.subsystem_device;
         self.class_list_580_boot(&pci)?;
         // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
@@ -2556,6 +2829,12 @@ impl Ga10xGpu {
             let _ =
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
+        }
+        if self.hwmon_i2c_handle != 0 {
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            let _ = self.rm_free(c, s, self.hwmon_i2c_handle);
+            self.hwmon_i2c_handle = 0;
+            self.hwmon_i2c_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_PENDING;
         }
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
