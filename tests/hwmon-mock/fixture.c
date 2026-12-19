@@ -863,6 +863,110 @@ static void test_hotspot_and_vram_temp_channels(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
+{
+    const char *label = NULL;
+    long v = 0;
+    struct nv_rs_hwmon_sample m;
+    struct kernel_param kp = { .arg = &hwmon_12vhpwr_pins };
+
+    /* 1. Default mode 0 hides curr1..6 and in1..6 while keeping in0 visible. */
+    mock_set_hwmon_12vhpwr_pins(0);
+    CHECK(nv_rs_hwmon_12vhpwr_pins() == 0, "default hwmon_12vhpwr_pins is 0");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 0) == 0444,
+          "in0_input remains visible when hwmon_12vhpwr_pins=0");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 1) == 0,
+          "in1_input hidden when hwmon_12vhpwr_pins=0");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_input, 0) == 0,
+          "curr1_input hidden when hwmon_12vhpwr_pins=0");
+
+    /* 2. Parameter setter validates 0..=2 and rejects out-of-range values. */
+    CHECK(nv_rs_hwmon_12vhpwr_pins_set("3", &kp) == -EINVAL,
+          "hwmon_12vhpwr_pins rejects value > 2");
+    CHECK(nv_rs_hwmon_12vhpwr_pins_set("1", &kp) == 0 && nv_rs_hwmon_12vhpwr_pins() == 1,
+          "hwmon_12vhpwr_pins accepts 1");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_input, 0) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_label, 5) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_crit, 5) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_curr, hwmon_curr_input, 6) == 0,
+          "curr1..6 visible and curr7 hidden when hwmon_12vhpwr_pins=1");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 1) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_label, 6) == 0444 &&
+          nv_rs_hwmon_is_visible(NULL, hwmon_in, hwmon_in_input, 7) == 0,
+          "in1..6 visible and in7 hidden when hwmon_12vhpwr_pins=1");
+
+    /* 3. 12V-2x6 per-pin telemetry: labels, crit=9500 mA, readings, and guard alert. */
+    reset_slot();
+    mock_pin_guard_warns = 0;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "register 12vhpwr slot");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
+          strcmp(label, "pwr_ch1") == 0,
+          "generic label before first sample");
+
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.temp_mc = 55000;
+    mock_sample.pin_valid_mask = 0x3f;
+    mock_sample.pin_source = NV_RS_HWMON_PIN_SRC_12VHPWR;
+    mock_sample.pin_guard_flags = NV_RS_HWMON_PIN_GUARD_OVERCURRENT | NV_RS_HWMON_PIN_GUARD_IMBALANCE;
+    mock_sample.curr_pin_ma[0] = 9650;
+    mock_sample.in_pin_mv[0] = 12040;
+    mock_sample.curr_pin_ma[5] = 5800;
+    mock_sample.in_pin_mv[5] = 12110;
+    mock_jiffies += 1000;
+
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 9650,
+          "curr1_input reports pin1 mA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 1, &v) == 0 && v == 12040,
+          "in1_input reports pin1 mV");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 5800,
+          "curr6_input reports pin6 mA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 6, &v) == 0 && v == 12110,
+          "in6_input reports pin6 mV");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_crit, 0, &v) == 0 &&
+          v == NV_RS_HWMON_12VHPWR_CRIT_MA,
+          "curr1_crit reports 9500 mA for 12VHPWR source");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
+          strcmp(label, "12vhpwr_pin1") == 0,
+          "curr1_label switches to 12vhpwr_pin1");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_in, hwmon_in_label, 6, &label) == 0 &&
+          strcmp(label, "12vhpwr_pin6") == 0,
+          "in6_label switches to 12vhpwr_pin6");
+    CHECK(mock_pin_guard_warns == 1, "12VHPWR guard alert logged on overcurrent/imbalance");
+
+    /* 4. PMGR multi-rail source: pwr_railN labels, absent channels -ENODATA, crit -ENODATA. */
+    mock_set_hwmon_poll_ms(0); /* passive mirror only */
+    memset(&m, 0, sizeof(m));
+    m.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    m.pin_valid_mask = 0x03; /* only rails 1 and 2 populated */
+    m.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    m.curr_pin_ma[0] = 3210;
+    m.in_pin_mv[0] = 12288;
+    m.curr_pin_ma[1] = 49096;
+    m.in_pin_mv[1] = 750;
+    nv_rs_hwmon_update_sample(32, &m);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
+          "PMGR rail1 current served");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 2, &v) == 0 && v == 750,
+          "PMGR rail2 voltage served");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 2, &v) == -ENODATA,
+          "unpopulated rail3 returns -ENODATA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_crit, 0, &v) == -ENODATA,
+          "curr1_crit returns -ENODATA for heterogeneous PMGR rails");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 1, &label) == 0 &&
+          strcmp(label, "pwr_rail2") == 0,
+          "PMGR rail2 label is pwr_rail2");
+
+    /* 5. TTL expiry invalidates pin channels cleanly. */
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "expired pin telemetry returns -ENODATA");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+    mock_set_hwmon_12vhpwr_pins(0);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -883,6 +987,7 @@ static void test_disabled_hwmon_stubs(void)
 
     memset(&m, 0, sizeof(m));
     memset(&mock_hwmon, 0, sizeof(mock_hwmon));
+    CHECK(nv_rs_hwmon_12vhpwr_pins() == 0, "disabled hwmon reports hwmon_12vhpwr_pins=0");
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 77) == 0, "disabled register_dev succeeds as no-op");
     CHECK(nv_rs_hwmon_register_dev_poll(&mock_dev, 77, NULL, NULL) == 0,
           "disabled register_dev_poll succeeds as no-op");
@@ -928,6 +1033,7 @@ int main(void)
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
     test_hotspot_and_vram_temp_channels();
+    test_12vhpwr_pin_and_pmgr_rail_channels();
 #else
     test_disabled_hwmon_stubs();
 #endif
