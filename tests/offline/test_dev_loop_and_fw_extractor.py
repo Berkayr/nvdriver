@@ -267,6 +267,34 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("reloaded without: nvidia_rs_uvm_bridge", proc.stderr)
         self.assertNotIn("health:post", calls)
 
+    def test_core_insertion_failure_names_removed_bridges(self):
+        proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), insmod_status=1)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("left unloaded: nvidia_rs_uvm_bridge", proc.stderr)
+
+    def test_display_timeout_names_removed_bridges_without_module_operations(self):
+        bridges = ("nvidia_rs_uvm_bridge", "nvidia_rs_modeset_bridge")
+        proc, _ = self.exercise_reload(bridges=bridges, display_failure=("nvidia_rs_drm", 124),
+                                       loaded_srcversion="OLD", rebuilt_srcversion="OLD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("left unloaded: nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge", proc.stderr)
+        self.assertNotIn("sudo:insmod", proc.stderr)
+
+    def test_restored_bridges_are_not_reported_as_unloaded(self):
+        proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",),
+                                       display_failure=("nvidia_rs_drm", 1),
+                                       loaded_srcversion="OLD", rebuilt_srcversion="OLD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("sudo:insmod ./uvm_bridge/nvidia_rs_uvm_bridge.ko", proc.stderr)
+        self.assertNotIn("left unloaded", proc.stderr)
+
+    def test_display_load_failure_names_bridge_that_failed_to_load(self):
+        proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=1,
+                                       bridge_insmod_fail="nvidia_rs_uvm_bridge")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("insmod ./nvidia_rs_modeset.ko failed", proc.stdout)
+        self.assertIn("left unloaded: nvidia_rs_uvm_bridge", proc.stderr)
+
     def test_dev_reload_refuses_loaded_bridge_without_rebuilt_module(self):
         proc, calls = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), missing_bridge_ko=True)
         self.assertEqual(proc.returncode, 2, proc.stderr)

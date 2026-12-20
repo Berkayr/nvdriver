@@ -146,6 +146,14 @@ restore_removed_bridges() {
             sudo insmod "$f" || echo "failed to restore $r from $f; load it again by hand" >&2
         fi
     done
+    # Each bridge is back or was named above.
+    REMOVED_BRIDGES=
+}
+
+# Bridges this run unloaded that are still out. Named on every exit after teardown starts,
+# because a later run only finds bridges that are loaded. Only reports; loads nothing.
+report_removed_bridges() {
+    [ -z "$REMOVED_BRIDGES" ] || echo "left unloaded:$REMOVED_BRIDGES (load them again by hand)" >&2
 }
 
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
@@ -269,6 +277,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    trap report_removed_bridges 0
     for b in $BRIDGES; do
         rmmod_rc=0
         rmmod_wait "$b" || rmmod_rc=$?
@@ -336,6 +345,7 @@ sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager 
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
+    report_removed_bridges
     restore_persistence || { [ "$reload_rc" -ne 0 ] || reload_rc=1; }
     exit "$reload_rc"
 }
@@ -350,6 +360,7 @@ for b in $BRIDGES; do
         BRIDGE_FAILED="$BRIDGE_FAILED $b"
     }
 done
+REMOVED_BRIDGES=$BRIDGE_FAILED
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
