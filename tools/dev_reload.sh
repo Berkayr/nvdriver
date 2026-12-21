@@ -131,6 +131,17 @@ for b in nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge; do
     esac
     BRIDGES="$BRIDGES $b"
 done
+# Any other module on the core (for example nvidia_rs_peermem) is not reloaded here and would
+# make the core rmmod fail after the GPU is unbound.
+users=
+for h in /sys/module/nvidia_rs/holders/*; do
+    [ -e "$h" ] || continue
+    case "${h##*/}" in
+    nvidia_rs_drm|nvidia_rs_modeset|nvidia_rs_uvm_bridge|nvidia_rs_modeset_bridge) ;;
+    *) users="$users ${h##*/}" ;;
+    esac
+done
+[ -z "$users" ] || { echo "refusing: nvidia_rs is in use by:$users (unload those first)"; exit 2; }
 
 # Puts back the bridges this run removed, from files of the loaded generation, while the old
 # core is still in. A bridge without such a file is reported instead of loading the rebuilt one.
@@ -336,7 +347,15 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
     done
-    rmmod_wait nvidia_rs || exit 1
+    rmmod_rc=0
+    rmmod_wait nvidia_rs || rmmod_rc=$?
+    if [ "$rmmod_rc" -ne 0 ]; then
+        # A refused rmmod leaves the old core live, so its bridges can go back.
+        if [ "$rmmod_rc" -ne 124 ] && [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" = live ]; then
+            restore_removed_bridges
+        fi
+        exit 1
+    fi
 fi
 
 sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
