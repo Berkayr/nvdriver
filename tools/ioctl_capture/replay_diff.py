@@ -134,6 +134,9 @@ def cmd_golden(a):
     workloads = {}
     for p in a.raw:
         name = p.rsplit("/", 1)[-1].removesuffix(".jsonl")
+        if name in workloads:
+            print(f"error: duplicate workload {name!r} from {p}", file=sys.stderr)
+            return 2
         workloads[name] = load_raw(p, keep_payload=a.keep_payload)
     with open(a.output, "w") as fh:
         json.dump({"driver": a.driver, "workloads": workloads}, fh, indent=0)
@@ -346,7 +349,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         "ours_steps": len(cand),
         "matched_steps": matched_steps,
         "status_matches": status_matches,
-        "status_match_rate_pct": round(100.0 * status_matches / matched_steps, 2) if matched_steps else 100.0,
+        "status_match_rate_pct": round(100.0 * status_matches / matched_steps, 2) if matched_steps else None,
         "not_supported_fallbacks": not_supported_fallbacks,
         "payload_checked_steps": payload_checked_steps,
         "payload_exact_matches": payload_exact_matches,
@@ -366,6 +369,10 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
         },
     }
     return issues + payload_issues, metrics
+
+
+def format_rate(rate):
+    return "n/a" if rate is None else f"{rate}%"
 
 
 def cmd_diff(a):
@@ -411,19 +418,21 @@ def cmd_diff(a):
 
     if a.baseline and not a.update_baseline and os.path.exists(a.baseline):
         with open(a.baseline) as fh:
-            baseline = {i.split(": payload mismatch at +", 1)[0] + ": payload mismatch"
-                        if ": payload mismatch at +" in i else i for i in json.load(fh)}
+            baseline = Counter(i.split(": payload mismatch at +", 1)[0] + ": payload mismatch"
+                               if ": payload mismatch at +" in i else i for i in json.load(fh))
     else:
-        baseline = set()
-    new = [i for i in issues if i not in baseline]
-    fixed = baseline - set(issues)
+        baseline = Counter()
+    observed = Counter(issues)
+    new = list((observed - baseline).elements())
+    fixed = list((baseline - observed).elements())
     payload_info = ""
     if metrics["payload_checked_steps"]:
         payload_info = (
             f", payload {metrics['payload_exact_matches']}/{metrics['payload_checked_steps']} "
-            f"({metrics['payload_byte_match_rate_pct']}% bytes)"
+            f"({format_rate(metrics['payload_byte_match_rate_pct'])} bytes)"
         )
-    print(f"{name}: stock {len(gold)} steps, ours {len(cand)}, status {metrics['status_match_rate_pct']}%{payload_info}, "
+    print(f"{name}: stock {len(gold)} steps, ours {len(cand)}, "
+          f"status {format_rate(metrics['status_match_rate_pct'])}{payload_info}, "
           f"divergences {len(issues)} (new {len(new)}, fixed {len(fixed)})")
     for i in new[: a.limit]:
         print("  NEW", i)

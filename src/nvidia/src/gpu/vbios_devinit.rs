@@ -13,6 +13,65 @@ pub mod gm107_gpio;
 use super::{acr_load::PMU_BASE, bus_stage, nvdec_hs_run as flcn, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
+/// Pascal architecture selected from `PMC_BOOT_0` for cold VBIOS Devinit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PascalDevinitChip {
+    Gp102,
+    Gp104,
+    Gp106,
+    Gp107,
+    Gp108,
+}
+
+impl PascalDevinitChip {
+    /// Map the supported Pascal PMC_BOOT_0 architecture field, refusing bus faults.
+    pub const fn from_boot0(boot0: Option<u32>) -> Option<Self> {
+        let value = match boot0 {
+            Some(value) if value != u32::MAX && value >> 20 != 0xbad => value,
+            _ => return None,
+        };
+        match (value >> 20) & 0x1ff {
+            0x132 => Some(Self::Gp102),
+            0x134 => Some(Self::Gp104),
+            0x136 => Some(Self::Gp106),
+            0x137 => Some(Self::Gp107),
+            0x138 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
+    pub const fn uses_gp107_sequence(self) -> bool {
+        matches!(self, Self::Gp107 | Self::Gp108)
+    }
+
+    pub const fn matches_verified_device(self, device: u16) -> bool {
+        matches!(
+            (device, self),
+            (0x1b81 | 0x1bb3, Self::Gp104) | (0x1cb3, Self::Gp107)
+        )
+    }
+}
+
+/// GeForce GTX 1080 device IDs (desktop `0x1b80`, mobile `0x1ba0`, Max-Q `0x1be0`; one name
+/// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
+pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
+
+/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+pub const fn cold_post_admitted(
+    device: u16,
+    chip: PascalDevinitChip,
+    allow_unverified: bool,
+) -> bool {
+    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+        return false;
+    }
+    chip.matches_verified_device(device) || allow_unverified
+}
+
+pub const fn is_gtx_1080(device: u16) -> bool {
+    device == GTX_1080_DEVICES[0] || device == GTX_1080_DEVICES[1] || device == GTX_1080_DEVICES[2]
+}
+
 /// Register polled by GP104 `_nv031120rm(gpu, 2)` and GV100 `_nv031121rm(gpu, 2)`.
 pub const REG_DEVINIT_COMPLETED: u32 = 0x2_240c;
 pub const DEVINIT_COMPLETED_BIT: u32 = 1 << 1;
@@ -119,10 +178,10 @@ pub fn gp104_prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool) -> Resul
 /// program the memory controller and the board stays un-POSTed `[O]`.
 ///
 /// The ClockManager+378 hook differs from GP104 `[A]`: `_nv005865rm` installs
-/// `_nv020722rm` for HAL index group 1 bits 0..2 (GP106/GP107/GP108) instead of
-/// `_nv020721rm`. It reads `0x205e4` first, runs ClockManager+380 (`_nv020717rm`,
-/// the same `0x1373xx` writes as GP104) only when bit 0 is clear, and never writes
-/// `0xe9f8`.
+/// `_nv020722rm` for HAL index group 1 bits 0..2 (GP107/GP108) instead of
+/// `_nv020721rm` (GP102/GP104/GP106) [D: stock HAL binders]. It reads `0x205e4`
+/// first, runs ClockManager+380 (`_nv020717rm`, the same `0x1373xx` writes) only
+/// when bit 0 is clear, and never writes `0xe9f8` [D: stock decompilation].
 pub fn gp107_prepare_devinit<I: RegisterIo>(io: &mut I) -> Result<(), NvStatus> {
     io.read32(NV_PMC_ENABLE)?;
     io.write32(NV_PMC_ENABLE, 0xffff_ffff)?;
@@ -164,6 +223,30 @@ fn prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool, gp107: bool) -> Re
 
 /// PMU+310 (`_nv051954rm`) with the GP104 bus, VBIOS and PMU callbacks.
 pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
+    preos_with_hook(io, |io| {
+        // GP104's PMU+2f0 hook (_nv052401rm) returns immediately. The
+        // surrounding callback still reads PMU CPUCTL through _nv028552rm.
+        io.read32(PMU_BASE + flcn::CPUCTL)?;
+        Ok(NvStatus::OK)
+    })
+}
+
+/// PMU+310 (`_nv051954rm`) and the GV100 PMU+2f0 hook (`_nv052403rm`).
+/// Its PMU+a00 child waits on `_nv028552rm`: after the GV100 Falcon
+/// constructors and parent initialisation, `+0x548=0x10a000`, `+0x558=0`,
+/// and `+0x581=1`, so it reads `0x10a100` and accepts bit 4.
+pub fn gv100_preos<I: super::acr_load::Services>(io: &mut I) -> Result<NvStatus, NvStatus> {
+    preos_with_hook(io, |io| match super::acr_load::pmu_slot_2f0(io) {
+        Ok(status) => Ok(status),
+        Err(super::acr_load::Error::Provider(status)) => Err(status),
+        Err(_) => Err(super::acr_load::GENERIC),
+    })
+}
+
+fn preos_with_hook<I: flcn::Io>(
+    io: &mut I,
+    hook: impl FnOnce(&mut I) -> Result<NvStatus, NvStatus>,
+) -> Result<NvStatus, NvStatus> {
     if io.read32(0x1728)? & 1 != 0 || io.read32(0x1724)? & (1 << 30) == 0 {
         return Ok(NvStatus::OK);
     }
@@ -179,9 +262,10 @@ pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
         match (io.read32(0x1598)? >> 12) & 0xf {
             0 => status = io.timeout_check(&mut timeout, 0x62)?,
             1 => {
-                // _nv028552rm reads CPUCTL. The GP104 callback selected for
-                // a running Falcon (_nv052401rm) returns immediately.
-                io.read32(PMU_BASE + flcn::CPUCTL)?;
+                let hook_status = hook(io)?;
+                if hook_status != NvStatus::OK {
+                    return Ok(hook_status);
+                }
                 break;
             }
             _ => break,
@@ -1084,22 +1168,61 @@ pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
 /// Maximum number of retired pages in an InfoROM `PBL` v2.00 / v3.00 object (`_nv037253rm`).
 pub const INFOROM_PBL_MAX_ENTRIES: usize = 64;
 
+/// Retired-page entries decoded from an InfoROM `PBL` object, in the order stock
+/// `_nv057676rm` serializes them into `NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS.offlined[]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PblEntries {
+    /// Number of valid entries in each array (stock's `validEntries`).
+    pub count: usize,
+    /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
+    pub ecc_on: [u32; INFOROM_PBL_MAX_ENTRIES],
+    /// 28-bit page frame numbers with ECC off (reply `+8`).
+    pub ecc_off: [u32; INFOROM_PBL_MAX_ENTRIES],
+    /// Bits `[31:29]` of the ECC-off word: the retirement source (reply `+20`).
+    pub sources: [u8; INFOROM_PBL_MAX_ENTRIES],
+    /// Upper dword of the ECC-off word: the RBC address (reply `+16`).
+    pub rbc: [u32; INFOROM_PBL_MAX_ENTRIES],
+    /// Per-page timestamp; only the v3.00 object carries the array (reply `+28`).
+    pub timestamps: [u32; INFOROM_PBL_MAX_ENTRIES],
+}
+
+impl PblEntries {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
+        ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
+        sources: [0; INFOROM_PBL_MAX_ENTRIES],
+        rbc: [0; INFOROM_PBL_MAX_ENTRIES],
+        timestamps: [0; INFOROM_PBL_MAX_ENTRIES],
+    };
+
+    pub const fn new() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Default for PblEntries {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Decodes all retired-page entries from a raw InfoROM `PBL` object using the exact
 /// stock 580.178.04 `_nv037253rm` / `_nv057676rm` packed layout:
 /// - v2.00 (`"3s2bwb3b128q5b"`, 1040 B): 64 × `u64` ECC-on at `+11`, 64 × `u64` ECC-off at `+523`
 /// - v2.01 (`"3s2bwb3b40q5b"`, 336 B): 20 × `u64` ECC-on at `+11`, 20 × `u64` ECC-off at `+171`
-/// - v3.00 (`"3s2bwb3b128q64d1b"`, 1292 B): 64 × `u64` ECC-on at `+11`, 64 × `u64` ECC-off at `+523`
+/// - v3.00 (`"3s2bwb3b128q64d1b"`, 1292 B): the v2.00 arrays, then 64 × `u32` timestamps at `+1035`
 ///
-/// Each output entry in `out_ecc_on` / `out_ecc_off` is the 28-bit 4 KiB page frame number
-/// (`low32 & 0x0fff_ffff`; physical VRAM byte address = `pfn << 12`), and `out_sources[i]`
-/// holds bits `[31:29]` of the ECC-off low word (retirement cause: SBE/DBE).
+/// `out.ecc_on` / `out.ecc_off` are the 28-bit 4 KiB page frame numbers
+/// (`low32 & 0x0fff_ffff`; physical VRAM byte address = `pfn << 12`), `out.sources` holds
+/// bits `[31:29]` of the ECC-off low word (retirement cause: SBE/DBE), `out.rbc` the upper
+/// dword of the ECC-off word and `out.timestamps` the v3.00 per-page timestamps (zero for
+/// the v2.x objects, which have no timestamp array).
 pub fn parse_inforom_pbl_entries(
     raw: &[u8],
-    out_ecc_on: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
-    out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
-    out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
+    out: &mut PblEntries,
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
-    parse_inforom_pbl_entries_with_checksum(raw, true, out_ecc_on, out_ecc_off, out_sources)
+    parse_inforom_pbl_entries_with_checksum(raw, true, out)
 }
 
 /// Like [`parse_inforom_pbl_entries`], but allows callers that already validated
@@ -1108,9 +1231,7 @@ pub fn parse_inforom_pbl_entries(
 pub fn parse_inforom_pbl_entries_with_checksum(
     raw: &[u8],
     verify_checksum: bool,
-    out_ecc_on: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
-    out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
-    out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
+    out: &mut PblEntries,
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
     if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
@@ -1132,6 +1253,12 @@ pub fn parse_inforom_pbl_entries_with_checksum(
     };
     let ecc_on_base = 11usize;
     let ecc_off_base = ecc_on_base + array_slots * 8;
+    // v3.00 appends one 32-bit timestamp per page after the two 64-bit arrays.
+    let timestamp_base = if (header.version, header.subversion) == (3, 0) {
+        ecc_off_base + array_slots * 8
+    } else {
+        usize::MAX
+    };
     let count = usize::from(raw[9])
         .min(max_valid)
         .min(INFOROM_PBL_MAX_ENTRIES);
@@ -1145,12 +1272,20 @@ pub fn parse_inforom_pbl_entries_with_checksum(
         }
         let on_lo = crate::le::idx::u32(raw, on_off);
         let off_lo = crate::le::idx::u32(raw, off_off);
-        out_ecc_on[valid] = on_lo & 0x0fff_ffff;
-        out_ecc_off[valid] = off_lo & 0x0fff_ffff;
-        out_sources[valid] = (off_lo >> 29) as u8;
+        out.ecc_on[valid] = on_lo & 0x0fff_ffff;
+        out.ecc_off[valid] = off_lo & 0x0fff_ffff;
+        out.sources[valid] = (off_lo >> 29) as u8;
+        out.rbc[valid] = crate::le::idx::u32(raw, off_off + 4);
+        out.timestamps[valid] =
+            if timestamp_base != usize::MAX && timestamp_base + i * 4 + 4 <= raw.len() {
+                crate::le::idx::u32(raw, timestamp_base + i * 4)
+            } else {
+                0
+            };
         valid += 1;
         i += 1;
     }
+    out.count = valid;
     Ok((header, valid))
 }
 
@@ -1317,6 +1452,51 @@ mod tests {
     use std::vec;
 
     #[test]
+    fn pascal_chip_comes_from_boot0_and_selects_stock_clock_group() {
+        for (boot0, chip, gp107_sequence) in [
+            (0x1320_00a1, PascalDevinitChip::Gp102, false),
+            (0x1340_00a1, PascalDevinitChip::Gp104, false),
+            (0x1360_00a1, PascalDevinitChip::Gp106, false),
+            (0x1370_00a1, PascalDevinitChip::Gp107, true),
+            (0x1380_00a1, PascalDevinitChip::Gp108, true),
+        ] {
+            let decoded = PascalDevinitChip::from_boot0(Some(boot0)).unwrap();
+            assert_eq!(decoded, chip);
+            assert_eq!(decoded.uses_gp107_sequence(), gp107_sequence);
+        }
+    }
+
+    #[test]
+    fn pascal_chip_mapping_rejects_unreadable_faulting_and_unknown_boot0() {
+        assert_eq!(PascalDevinitChip::from_boot0(None), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(u32::MAX)), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(0xbadf_1002)), None);
+        assert_eq!(PascalDevinitChip::from_boot0(Some(0x1390_00a1)), None);
+    }
+
+    #[test]
+    fn verified_pascal_devices_keep_their_architecture_cross_checks() {
+        assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1b81));
+        assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1bb3));
+        assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
+    }
+
+    #[test]
+    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
+        for device in [0x1b06, 0x1b38, 0x1b07] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+        }
+        for device in GTX_1080_DEVICES {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
+        }
+        assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
+        assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));
+    }
+
+    #[test]
     fn p4_vram_requires_completed_post_and_valid_geometry() {
         use crate::gpu::acr_load::tests::model;
 
@@ -1403,6 +1583,43 @@ mod tests {
             assert_eq!(gp104_preos(&mut io), Ok(NvStatus(status)), "{row}");
             assert_eq!(io.trace.join(" "), fields.next().unwrap(), "{row}");
         }
+    }
+
+    #[test]
+    fn gv100_preos_propagates_the_pmu_a00_wait_timeout() {
+        use crate::gpu::acr_load::tests::model;
+
+        let mut io = model(
+            "fail= vreal=1",
+            "1728=0 1724=40000000 1594=5000 1598=1000 1584=0 10a100=0",
+            "",
+            &[],
+        );
+        io.checks.push(NvStatus(0x65).0);
+        assert_eq!(gv100_preos(&mut io), Ok(NvStatus(0x65)));
+        assert_eq!(
+            io.trace.join(" "),
+            "r:1728:0 r:1724:40000000 ts:249f0:0 r:1594:5000 r:1598:1000 \
+             r:1584:0 w:1584:200 ts:2710:0 r:10a100:0 tc:101:65 r:10a100:0 pd"
+        );
+    }
+
+    #[test]
+    fn gv100_preos_waits_for_only_bit_four_at_the_derived_register() {
+        use crate::gpu::acr_load::tests::model;
+
+        let mut io = model(
+            "fail= vreal=1",
+            "1728=0 1724=40000000 1594=5000 1598=1000 1584=0 10a100=20,10",
+            "",
+            &[],
+        );
+        assert_eq!(gv100_preos(&mut io), Ok(NvStatus::OK));
+        assert_eq!(
+            io.trace.join(" "),
+            "r:1728:0 r:1724:40000000 ts:249f0:0 r:1594:5000 r:1598:1000 \
+             r:1584:0 w:1584:200 ts:2710:0 r:10a100:20 tc:101:0 r:10a100:10"
+        );
     }
 
     #[test]
@@ -1641,6 +1858,27 @@ mod tests {
     }
 
     #[test]
+    fn pbl_v2_entries_carry_rbc_but_no_timestamp() {
+        // A v2.00 PBL has no timestamp array (that is v3.00 only), but its ECC-off words
+        // still carry the upper dword that stock `_nv057676rm` reports as `rbcAddress`.
+        let mut pbl = [0u8; 1040];
+        pbl[8] = 12; // 4 KiB pages
+        pbl[9] = 1;
+        pbl[11..15].copy_from_slice(&0x0012_3456u32.to_le_bytes());
+        pbl[523..527].copy_from_slice(&((5u32 << 29) | 0x0011_0001).to_le_bytes());
+        pbl[527..531].copy_from_slice(&0xfeed_faceu32.to_le_bytes());
+        finalize_inforom(&mut pbl, b"PBL", 2, 0);
+        let mut entries = PblEntries::new();
+        let (_, count) = parse_inforom_pbl_entries(&pbl, &mut entries).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(entries.ecc_on[0], 0x0012_3456);
+        assert_eq!(entries.ecc_off[0], 0x0011_0001);
+        assert_eq!(entries.sources[0], 5);
+        assert_eq!(entries.rbc[0], 0xfeed_face);
+        assert_eq!(entries.timestamps[0], 0);
+    }
+
+    #[test]
     fn pack_devinit_buffers_rejects_truncated_rom_slices_without_panicking() {
         let img = DevinitImage {
             ucode_rom_offset: 0x100,
@@ -1687,5 +1925,20 @@ mod tests {
         assert_eq!(decode_devinit_posted_word(u32::MAX), None);
         assert_eq!(decode_devinit_posted_word(0xbadf_3002), None);
         assert_eq!(decode_devinit_posted_word(0xbad0_0002), None);
+    }
+
+    #[test]
+    fn devinit_post_check_requires_the_completed_bit() {
+        use crate::gpu::acr_load::tests::model;
+
+        for (word, posted) in [
+            (0, false),
+            (DEVINIT_COMPLETED_BIT, true),
+            (0xbadf_3002, false),
+        ] {
+            let mut io = model("fail=", &std::format!("2240c={word:x}"), "", &[]);
+            assert_eq!(is_gpu_posted(&mut io), Ok(posted));
+            assert_eq!(io.trace, [std::format!("r:2240c:{word:x}")]);
+        }
     }
 }
